@@ -9,9 +9,13 @@ from pathlib import Path
 from typing import Any
 
 from .models import VideoMetadata
+from .resources import media_tool, media_tool_env
 
 LOGGER = logging.getLogger(__name__)
 _METADATA_SCAN_BYTES = 5 * 1024 * 1024
+_PROBE_TAGS = (
+    "timecode,creation_time,model,com.apple.quicktime.model,product_name,manufacturer"
+)
 
 
 def _fps_from_value(value: str) -> float:
@@ -81,28 +85,37 @@ def _detect_sony_profile(file_path: Path) -> tuple[str | None, str | None]:
 
     try:
         with file_path.open("rb") as source:
-            chunks = [source.read(_METADATA_SCAN_BYTES)]
-            source.seek(0, 2)
-            file_size = source.tell()
-            if file_size > _METADATA_SCAN_BYTES:
-                source.seek(-_METADATA_SCAN_BYTES, 2)
-                chunks.append(source.read(_METADATA_SCAN_BYTES))
+            size = source.seek(0, 2)
+            offsets = [0]
+            if size > _METADATA_SCAN_BYTES:
+                offsets.append(max(_METADATA_SCAN_BYTES, size - _METADATA_SCAN_BYTES))
+            prefix = b""
+            for offset in offsets:
+                source.seek(offset)
+                text = prefix + source.read(_METADATA_SCAN_BYTES).lower()
+                if b"s-log3" in text:
+                    gamma = "s-log3"
+                if b"s-gamut3.cine" in text:
+                    primaries = "s-gamut3.cine"
+                elif primaries is None and b"s-gamut3" in text:
+                    primaries = "s-gamut3"
+                if gamma and primaries == "s-gamut3.cine":
+                    break
+                # A marker can straddle the two adjacent windows on short clips.
+                if offset == 0 and size <= 2 * _METADATA_SCAN_BYTES:
+                    prefix = text[-(len(b"s-gamut3.cine") - 1) :]
     except OSError:
         LOGGER.exception("Unable to read colour metadata from %s", file_path)
-        return gamma, primaries
-
-    for chunk in chunks:
-        text = chunk.lower()
-        if b"s-log3" in text:
-            gamma = "s-log3"
-        if b"s-gamut3.cine" in text:
-            primaries = "s-gamut3.cine"
-        elif b"s-gamut3" in text and primaries is None:
-            primaries = "s-gamut3"
     return gamma, primaries
 
 
-def get_file_info(file_path: Path) -> VideoMetadata:
+def local_input_options(file_path: Path) -> list[str]:
+    """Open camera clips with the expected demuxer and local file protocol."""
+    demuxer = "mxf" if file_path.suffix.lower() == ".mxf" else "mov"
+    return ["-protocol_whitelist", "file", "-f", demuxer]
+
+
+def get_file_info(file_path: Path, *, detect_profile: bool = True) -> VideoMetadata:
     """Probe source metadata and return safe defaults when probing is incomplete."""
     frames = 0
     timecode: str | None = None
@@ -112,24 +125,27 @@ def get_file_info(file_path: Path) -> VideoMetadata:
     camera_model: str | None = None
 
     command = [
-        "ffprobe",
+        media_tool("ffprobe"),
         "-v",
         "error",
         "-show_entries",
         "stream=codec_type,avg_frame_rate,r_frame_rate,nb_frames,duration:"
-        "stream_disposition:stream_tags:format=duration:format_tags:stream_side_data",
+        f"stream_disposition=attached_pic:stream_tags={_PROBE_TAGS}:"
+        f"format=duration:format_tags={_PROBE_TAGS}:stream_side_data=side_data_type,timecode",
         "-of",
         "json",
-        str(file_path),
+        *local_input_options(file_path),
+        str(file_path.absolute()),
     ]
     try:
         result = subprocess.run(
             command,
+            env=media_tool_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="ignore",
-            check=False,
+            check=True,
         )
         data = json.loads(result.stdout)
         streams = data.get("streams", [])
@@ -145,27 +161,30 @@ def get_file_info(file_path: Path) -> VideoMetadata:
             1 for stream in streams if stream.get("codec_type") == "audio"
         )
 
-        if video_streams:
-            video_stream = video_streams[0]
-            avg_rate = video_stream.get("avg_frame_rate")
-            if avg_rate in (None, "", "0/0", "0/1"):
-                avg_rate = video_stream.get("r_frame_rate", "25/1")
-            fps = _fps_from_value(avg_rate)
-            source_frames = video_stream.get("nb_frames", "")
-            if source_frames.isdecimal():
-                frames = int(source_frames)
-            if not frames:
-                for duration in (
-                    video_stream.get("duration"),
-                    container.get("duration"),
-                ):
-                    try:
-                        seconds = float(duration)
-                    except TypeError, ValueError:
-                        continue
-                    if math.isfinite(seconds) and seconds > 0:
-                        frames = round(seconds * fps)
-                        break
+        if not video_streams:
+            message = f"No video stream in {file_path.name}"
+            raise ValueError(message)
+
+        video_stream = video_streams[0]
+        avg_rate = video_stream.get("avg_frame_rate")
+        if avg_rate in (None, "", "0/0", "0/1"):
+            avg_rate = video_stream.get("r_frame_rate", "25/1")
+        fps = _fps_from_value(avg_rate)
+        source_frames = video_stream.get("nb_frames", "")
+        if source_frames.isdecimal():
+            frames = int(source_frames)
+        if not frames:
+            for duration in (
+                video_stream.get("duration"),
+                container.get("duration"),
+            ):
+                try:
+                    seconds = float(duration)
+                except TypeError, ValueError:
+                    continue
+                if math.isfinite(seconds) and seconds > 0:
+                    frames = round(seconds * fps)
+                    break
 
         timecode = _find_timecode(streams, format_tags, file_path.suffix.lower())
         creation_time = format_tags.get("creation_time")
@@ -173,10 +192,13 @@ def get_file_info(file_path: Path) -> VideoMetadata:
             video_tags = video_streams[0].get("tags", {})
             creation_time = video_tags.get("creation_time")
         camera_model = _find_camera_model(format_tags, video_streams)
-    except json.JSONDecodeError, OSError, ValueError, subprocess.SubprocessError:
-        LOGGER.exception("Unable to probe %s", file_path)
+    except subprocess.CalledProcessError as error:
+        message = f"FFprobe could not read {file_path.name}: {error.stderr.strip()}"
+        raise ValueError(message) from error
 
-    gamma, primaries = _detect_sony_profile(file_path)
+    gamma, primaries = (
+        _detect_sony_profile(file_path) if detect_profile else (None, None)
+    )
     return VideoMetadata(
         frames=frames,
         timecode=timecode,

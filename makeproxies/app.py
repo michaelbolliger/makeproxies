@@ -35,6 +35,8 @@ from .resources import (
     DEFAULT_INPUT_DIR,
     DEFAULT_OUTPUT_DIR,
     SCRIPT_DIR,
+    media_tool,
+    media_tool_env,
     sony_lut,
 )
 from .transcode import (
@@ -213,7 +215,8 @@ def check_filter(filter_name: str) -> bool:
     """Return whether this FFmpeg build exposes a named filter."""
     try:
         result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-filters"],
+            [media_tool("ffmpeg"), "-hide_banner", "-filters"],
+            env=media_tool_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -231,7 +234,7 @@ def ensure_lut_file(lut_path: Path | None, no_lut: bool) -> bool:
         return True
     console.print(
         "[bold red]Required LUT file not found:[/bold red] "
-        f"[yellow]{lut_path}[/yellow]\n"
+        f"[yellow]{escape(str(lut_path))}[/yellow]\n"
         "Add a compatible .cube file, pass --lut-file, or use --no-lut."
     )
     return False
@@ -243,31 +246,46 @@ def discover_input_files(
     """Find supported source files in deterministic order."""
     if input_path.is_file():
         return [input_path] if input_path.suffix.lower() in SUPPORTED_EXTENSIONS else []
-    iterator = input_path.rglob("*") if recursive else input_path.iterdir()
     root = input_path.resolve()
     output = output_dir.resolve() if output_dir is not None else root
     exclude_output = output != root and output.is_relative_to(root)
-    return sorted(
-        (
-            path
-            for path in iterator
-            if path.is_file()
-            and path.suffix.lower() in SUPPORTED_EXTENSIONS
-            and not (exclude_output and path.resolve().is_relative_to(output))
-        ),
-        key=lambda path: (str(path).casefold(), str(path)),
-    )
+    files = []
+
+    def raise_walk_error(error: OSError) -> None:
+        raise error
+
+    for directory, subdirs, names in input_path.walk(on_error=raise_walk_error):
+        if not recursive:
+            subdirs.clear()
+        elif exclude_output:
+            subdirs[:] = [
+                name for name in subdirs if (directory / name).resolve() != output
+            ]
+        for name in names:
+            path = directory / name
+            if path.suffix.lower() not in SUPPORTED_EXTENSIONS or not path.is_file():
+                continue
+            if (
+                exclude_output
+                and path.is_symlink()
+                and path.resolve().is_relative_to(output)
+            ):
+                continue
+            files.append(path)
+    return sorted(files, key=lambda path: (str(path).casefold(), str(path)))
 
 
 def _run_ffmpeg(
     command: list[str], progress: Progress, job_id: TaskID
 ) -> tuple[int, str]:
     # A file keeps stderr from filling a pipe while stdout streams progress.
-    LOGGER.debug("FFmpeg command: %s", format_command(command))
+    if LOGGER.isEnabledFor(logging.DEBUG):
+        LOGGER.debug("FFmpeg command: %s", format_command(command))
     with (
         tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr,
         subprocess.Popen(
             command,
+            env=media_tool_env(),
             stdout=subprocess.PIPE,
             stderr=stderr,
             encoding="utf-8",
@@ -323,28 +341,39 @@ def process_file(
 ) -> JobResult:
     """Convert one source file and return a result instead of exiting the process."""
     label = escape(file_path.name)
-    progress.update(job_id, description=f"Probing {label}...")
-    metadata = get_file_info(file_path)
-    if verbose:
-        LOGGER.info("Metadata for %s: %s", file_path.name, metadata)
 
-    output = (batch.plan if batch else plan_output)(
-        file_path,
-        output_dir,
-        metadata,
-        sort_by_date=sort_by_date,
-        suffix=suffix,
-        overwrite_mode=overwrite_mode,
-    )
-    if output.skipped:
+    def next_output() -> OutputPlan:
+        return (batch.plan if batch else plan_output)(
+            file_path,
+            output_dir,
+            metadata,
+            sort_by_date=sort_by_date,
+            suffix=suffix,
+            overwrite_mode=overwrite_mode,
+        )
+
+    def skip_output(path: Path) -> JobResult:
         progress.update(
             job_id,
             description=f"[yellow]Skipped[/yellow] {label}",
             completed=100,
             total=100,
         )
-        LOGGER.info("Skipping existing file: %s", output.path)
+        LOGGER.info("Skipping existing file: %s", path)
         return JobResult(file_path, success=True, skipped=True)
+
+    if overwrite_mode == "skip" and not sort_by_date and not dry_run:
+        existing = output_dir / f"{file_path.stem}{suffix}.mp4"
+        if existing.is_file():
+            return skip_output(existing)
+
+    progress.update(job_id, description=f"Probing {label}...")
+    metadata = get_file_info(file_path, detect_profile=use_lut)
+    if verbose:
+        LOGGER.info("Metadata for %s: %s", file_path.name, metadata)
+    output = next_output()
+    if output.skipped:
+        return skip_output(output.path)
 
     if metadata.frames > 0:
         progress.update(job_id, total=metadata.frames)
@@ -370,10 +399,13 @@ def process_file(
         use_lut=use_lut,
         encoder=encoder,
         overlays_supported=overlays_supported,
+        overwrite=not dry_run or overwrite_mode == "overwrite",
     )
-    command_text = format_command(command)
     if dry_run:
-        console.print(f"DRY RUN: {command_text}", style="cyan", markup=False)
+        command_text = format_command(command)
+        console.print(
+            f"DRY RUN: {command_text}", style="cyan", markup=False, soft_wrap=True
+        )
         LOGGER.info("DRY RUN: %s", command_text)
         progress.update(
             job_id,
@@ -383,16 +415,16 @@ def process_file(
         )
         return JobResult(file_path, success=True)
 
-    output.path.parent.mkdir(parents=True, exist_ok=True)
     progress.update(job_id, description=f"[green]Processing[/green] {label}")
     LOGGER.info("Starting: %s -> %s", file_path, output.path)
     started = time.time()
     try:
+        output.path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(
             prefix=".makeproxies-", dir=output.path.parent
         ) as stage:
             staged = Path(stage) / "proxy.mp4"
-            command[-1] = str(staged)
+            command[-1] = str(staged.absolute())
             return_code, stderr_output = _run_ffmpeg(command, progress, job_id)
             if return_code and encoder not in {"libx264", "libx265"}:
                 LOGGER.warning(
@@ -418,7 +450,20 @@ def process_file(
                 )
                 return_code, stderr_output = _run_ffmpeg(command, progress, job_id)
             if return_code == 0:
-                _publish_proxy(staged, output.path, overwrite_mode == "overwrite")
+                while True:
+                    try:
+                        _publish_proxy(
+                            staged, output.path, overwrite_mode == "overwrite"
+                        )
+                        break
+                    except FileExistsError:
+                        if overwrite_mode == "skip":
+                            if output.path.is_dir():
+                                raise IsADirectoryError(output.path) from None
+                            return skip_output(output.path)
+                        if overwrite_mode != "rename":
+                            raise
+                        output = next_output()
     except OSError as error:
         LOGGER.exception("Unable to create proxy for %s", file_path)
         console.print(
@@ -519,6 +564,13 @@ def _run_batch(args: argparse.Namespace, logs_base: Path, log_file: Path) -> int
 
     input_path = args.root_input or args.input
     recursive = args.root_input is not None
+    if recursive and not input_path.is_dir():
+        console.print(
+            f"--root-input requires an existing directory: {input_path}",
+            style="bold red",
+            markup=False,
+        )
+        return 1
     if not input_path.exists():
         if input_path == DEFAULT_INPUT_DIR:
             if args.dry_run:
@@ -543,6 +595,19 @@ def _run_batch(args: argparse.Namespace, logs_base: Path, log_file: Path) -> int
     if not ensure_lut_file(args.lut_file, args.no_lut):
         return 1
 
+    if input_path.is_file() and input_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        console.print(
+            f"Unsupported input file: {input_path}. Choose an MXF or MP4 clip.",
+            style="red",
+            markup=False,
+        )
+        return 1
+    if args.output.exists() and not args.output.is_dir():
+        console.print(
+            f"Output must be a directory: {args.output}", style="red", markup=False
+        )
+        return 1
+
     input_files = discover_input_files(input_path, recursive, args.output)
     if not input_files:
         console.print(
@@ -552,10 +617,15 @@ def _run_batch(args: argparse.Namespace, logs_base: Path, log_file: Path) -> int
         )
         return 0
 
-    missing_tools = [tool for tool in ("ffmpeg", "ffprobe") if not shutil.which(tool)]
+    missing_tools = [
+        tool for tool in ("ffmpeg", "ffprobe") if not shutil.which(media_tool(tool))
+    ]
     if missing_tools:
         console.print(
-            f"[bold red]Required tools not found: {', '.join(missing_tools)}.[/bold red]"
+            f"Missing {', '.join(missing_tools)}. Install FFmpeg with FFprobe and add them to PATH, "
+            "or place both tools beside the packaged Makeproxies executable.",
+            style="bold red",
+            markup=False,
         )
         return 1
 

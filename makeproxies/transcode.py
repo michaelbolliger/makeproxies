@@ -10,7 +10,9 @@ from collections.abc import Set
 from datetime import date
 from pathlib import Path
 
+from .media import local_input_options
 from .models import OutputPlan, VideoMetadata
+from .resources import media_tool, media_tool_env
 
 LOGGER = logging.getLogger(__name__)
 FFMPEG_NOT_FOUND_MESSAGE = "ffmpeg not found in PATH."
@@ -60,7 +62,8 @@ def get_encoder(codec: str, force_cpu: bool = False) -> str:
         )
     try:
         result = subprocess.run(
-            ["ffmpeg", "-hide_banner", "-encoders"],
+            [media_tool("ffmpeg"), "-hide_banner", "-encoders"],
+            env=media_tool_env(),
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -105,22 +108,30 @@ def plan_output(
 
     base_name = file_path.stem
     output_file = final_output_dir / f"{base_name}{suffix}.mp4"
-    protected = reserved | {output_key(file_path)}
+    source_key = output_key(file_path)
+
+    def protected(path: Path) -> bool:
+        key = output_key(path)
+        return key == source_key or key in reserved
 
     def occupied(path: Path) -> bool:
-        return path.exists() or path.is_symlink() or output_key(path) in protected
+        return path.exists(follow_symlinks=False) or protected(path)
 
     if not occupied(output_file):
         return OutputPlan(output_file)
 
+    if overwrite_mode != "rename" and output_file.is_dir():
+        raise IsADirectoryError(output_file)
     if overwrite_mode == "skip":
         return OutputPlan(output_file, skipped=True)
     if overwrite_mode == "rename":
         number = 1
-        while occupied(output_file):
+        while True:
             output_file = final_output_dir / f"{base_name}{suffix}-{number}.mp4"
+            if not occupied(output_file):
+                break
             number += 1
-    elif output_key(output_file) in protected:
+    elif protected(output_file):
         raise ValueError(OUTPUT_COLLISION_MESSAGE, str(output_file))
     return OutputPlan(output_file)
 
@@ -193,6 +204,7 @@ def build_ffmpeg_command(
     use_lut: bool,
     encoder: str,
     overlays_supported: bool,
+    overwrite: bool = True,
 ) -> list[str]:
     """Return the complete FFmpeg invocation for a single proxy job."""
     video_filters = build_video_filters(
@@ -212,14 +224,15 @@ def build_ffmpeg_command(
         )
 
     command = [
-        "ffmpeg",
-        "-y",
+        media_tool("ffmpeg"),
+        "-y" if overwrite else "-n",
         "-hide_banner",
         "-loglevel",
         "error",
         "-nostdin",
+        *local_input_options(file_path),
         "-i",
-        str(file_path),
+        str(file_path.absolute()),
         "-filter_complex",
         ";".join(filter_complex),
         "-map",
@@ -240,10 +253,9 @@ def build_ffmpeg_command(
     else:
         command.extend(["-preset", "fast", "-crf", "23"])
 
+    command.extend(["-pix_fmt", "yuv420p"])
     if "hevc" in encoder or "x265" in encoder:
         command.extend(["-tag:v", "hvc1"])
-    else:
-        command.extend(["-pix_fmt", "yuv420p"])
 
     command.extend(
         [
@@ -280,12 +292,16 @@ def build_ffmpeg_command(
                 f"original_creation_time={metadata.creation_time}",
             ]
         )
-    command.extend(["-movflags", "+faststart+use_metadata_tags", str(output_file)])
+    command.extend(
+        ["-movflags", "+faststart+use_metadata_tags", str(output_file.absolute())]
+    )
     return command
 
 
 def format_command(command: list[str]) -> str:
-    """Format a copy/pasteable command for the current shell family."""
+    """Format a command for PowerShell on Windows or a POSIX shell elsewhere."""
     if os.name == "nt":
-        return subprocess.list2cmdline(command)
+        # PowerShell also recognizes the four typographic single quotes.
+        quotes = str.maketrans({char: char * 2 for char in "'‘’‚‛"})
+        return "& " + " ".join(f"'{arg.translate(quotes)}'" for arg in command)
     return shlex.join(command)

@@ -45,7 +45,7 @@ def test_dry_run_prints_command_and_does_not_create_output(
     monkeypatch.setattr(
         app,
         "get_file_info",
-        lambda _path: VideoMetadata(frames=10, audio_streams=1),
+        lambda _path, **_kwargs: VideoMetadata(frames=10, audio_streams=1),
     )
     progress = Progress()
     task_id = progress.add_task("test", total=None)
@@ -67,7 +67,9 @@ def test_dry_run_prints_command_and_does_not_create_output(
     )
 
     assert result.success
-    assert "DRY RUN: ffmpeg" in capsys.readouterr().out
+    preview = capsys.readouterr().out
+    assert "DRY RUN:" in preview and "ffmpeg" in preview and "-n" in preview
+    assert len(preview.splitlines()) == 1
     assert not output_dir.exists()
 
 
@@ -86,6 +88,57 @@ def test_recursive_discovery_excludes_nested_output(tmp_path: Path) -> None:
     source = tmp_path / "clip.mxf"
     source.touch()
     assert app.discover_input_files(tmp_path, True, output) == [source]
+
+
+def test_root_input_requires_directory(tmp_path: Path, capsys) -> None:
+    source = tmp_path / "clip.mp4"
+    source.touch()
+
+    assert app.main(["--root-input", str(source), "--log-dir", str(tmp_path)]) == 1
+    assert "--root-input requires an existing directory" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("mode", ["skip", "rename"])
+def test_destination_created_during_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    source = tmp_path / "clip.mxf"
+    source.touch()
+    destination = tmp_path / "clip.mp4"
+
+    def fake_ffmpeg(command, _progress, _task):
+        destination.write_bytes(b"other proxy")
+        Path(command[-1]).write_bytes(b"new proxy")
+        return 0, ""
+
+    monkeypatch.setattr(app, "get_file_info", lambda _path, **_kwargs: VideoMetadata())
+    monkeypatch.setattr(app, "_run_ffmpeg", fake_ffmpeg)
+    progress = Progress()
+    result = app.worker_wrapper(
+        source,
+        tmp_path,
+        None,
+        False,
+        "libx264",
+        mode,
+        False,
+        progress,
+        False,
+        False,
+        False,
+        "",
+        app.BatchOutputs([source]),
+    )
+
+    assert result.success
+    assert result.skipped == (mode == "skip")
+    assert destination.read_bytes() == b"other proxy"
+    renamed = tmp_path / "clip-1.mp4"
+    if mode == "rename":
+        assert renamed.read_bytes() == b"new proxy"
+    else:
+        assert not renamed.exists()
+    assert not list(tmp_path.glob(".makeproxies-*"))
 
 
 @pytest.mark.parametrize("mode", ["skip", "rename", "overwrite"])
@@ -124,7 +177,9 @@ def test_hardware_retry_preserves_existing_proxy_on_failure(
             return 0, ""
         return 1, "test encoder failure"
 
-    monkeypatch.setattr(app, "get_file_info", lambda _path: VideoMetadata(frames=10))
+    monkeypatch.setattr(
+        app, "get_file_info", lambda _path, **_kwargs: VideoMetadata(frames=10)
+    )
     monkeypatch.setattr(app, "_run_ffmpeg", fake_ffmpeg)
     progress = Progress()
     task_id = progress.add_task("test", total=None)
@@ -149,3 +204,36 @@ def test_hardware_retry_preserves_existing_proxy_on_failure(
         b"replacement" if retry_succeeds else b"original proxy"
     )
     assert list(tmp_path.iterdir()) == [original_proxy]
+
+
+def test_existing_proxy_skips_probe_on_normal_rerun(
+    tmp_path: Path, monkeypatch
+) -> None:
+    source = tmp_path / "clip.mxf"
+    source.touch()
+    (tmp_path / "clip.mp4").write_bytes(b"previous proxy")
+    monkeypatch.setattr(
+        app, "get_file_info", lambda *_args, **_kwargs: pytest.fail("unexpected probe")
+    )
+    result = app.worker_wrapper(
+        source,
+        tmp_path,
+        None,
+        True,
+        "libx264",
+        "skip",
+        False,
+        Progress(),
+        False,
+        False,
+        False,
+        "",
+        app.BatchOutputs([source]),
+    )
+    assert result.success and result.skipped
+
+
+def test_explicit_unsupported_input_fails(tmp_path: Path) -> None:
+    source = tmp_path / "notes.txt"
+    source.touch()
+    assert app.main(["--input", str(source), "--log-dir", str(tmp_path)]) == 1

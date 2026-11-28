@@ -5,7 +5,15 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project uses [Semantic Versioning](https://semver.org/).
 
-## [0.2.0] (unreleased)
+## [0.2.1] - 2026-11-28
+
+- Ship archives that extract to the executable name used in the quick start. Packaged installs can use FFmpeg and FFprobe from PATH or beside the executable.
+- Skip probing existing proxies on normal runs without date sorting. Reduce redundant Sony marker reads and skip the scan entirely with `--no-lut`.
+- Reduce output planning time for large batches and honor skip or rename when another process creates the destination during encoding.
+- Produce 8-bit 4:2:0 proxies with both video codecs. Handle paths beginning with a hyphen and format Windows command previews for PowerShell.
+- Reject unreadable clips during dry runs and report unsupported input files and invalid output directories.
+
+## [0.2.0] - 2026-11-28
 
 - Preserve source aspect ratio in a square pixel 1280×720 frame.
 - Protect input clips and prevent collisions between workers. A failed encode leaves existing proxies intact.

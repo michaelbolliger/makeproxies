@@ -18,7 +18,9 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
       - name: Set up uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
@@ -73,7 +75,14 @@ jobs:
 
     steps:
       - name: Checkout code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          # Release builds omit locally supplied Sony LUTs.
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/lut/
 
       - name: Set up uv
         uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
@@ -91,22 +100,24 @@ jobs:
         run: uv run python scripts/smoke_package.py
 
       - name: Upload executable
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: makeproxies-${{ matrix.artifact_name }}
+          if-no-files-found: error
           path: dist/${{ matrix.binary_name }}
 
   release:
     name: Publish release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    concurrency: release-${{ github.ref }}
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
 
     steps:
       - name: Download executables
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: release
 
@@ -117,13 +128,24 @@ jobs:
             artifact_name="$(basename "$(dirname "$executable")")"
             file_name="$(basename "$executable")"
             cp "$executable" "release-assets/${artifact_name}-${file_name}"
+            if [[ "$file_name" == *.exe ]]; then
+              zip -jq "release-assets/${artifact_name}.zip" "$executable"
+            else
+              chmod 755 "$executable"
+              tar -czf "release-assets/${artifact_name}.tar.gz" -C "$(dirname "$executable")" "$file_name"
+            fi
           done
 
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if ! gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+          if draft="$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json isDraft --jq .isDraft)"; then
+            if [[ "$draft" != true ]]; then
+              echo "Release already published. Keeping existing assets."
+              exit 0
+            fi
+          else
             gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --verify-tag --generate-notes --draft
           fi
           gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber release-assets/*

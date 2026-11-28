@@ -98,11 +98,13 @@ def test_slog_filters_include_lut_and_overlays(tmp_path: Path) -> None:
     assert any("text=clip:expansion=none" in filter_ for filter_ in filters)
 
 
+@pytest.mark.parametrize("encoder", ["libx264", "libx265"])
 def test_ffmpeg_command_maps_audio_and_preserves_expected_metadata(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, encoder: str
 ) -> None:
-    source = tmp_path / "clip.mp4"
-    output = tmp_path / "output" / "clip.mp4"
+    monkeypatch.chdir(tmp_path)
+    source = Path("-clip.mp4")
+    output = Path("-output") / "clip.mp4"
     metadata = VideoMetadata(
         frames=10,
         timecode="01:02:03:04",
@@ -116,7 +118,7 @@ def test_ffmpeg_command_maps_audio_and_preserves_expected_metadata(
         metadata,
         lut_path=tmp_path / "look.cube",
         use_lut=False,
-        encoder="libx264",
+        encoder=encoder,
         overlays_supported=False,
     )
 
@@ -124,7 +126,31 @@ def test_ffmpeg_command_maps_audio_and_preserves_expected_metadata(
     assert "[0:a:0][0:a:1]amix=inputs=2" in filter_complex
     assert command[command.index("-c:v") : command.index("-c:v") + 2] == [
         "-c:v",
-        "libx264",
+        encoder,
     ]
     assert "original_creation_time=2026-07-17T12:00:00Z" in command
-    assert command[-1] == str(output)
+    assert command[command.index("-i") + 1] == str(source.absolute())
+    assert command[command.index("-pix_fmt") + 1] == "yuv420p"
+    assert ("hvc1" in command) == (encoder == "libx265")
+    assert command[-1] == str(output.absolute())
+
+
+@pytest.mark.parametrize("mode", ["skip", "overwrite", "rename"])
+def test_directory_at_output_path(tmp_path: Path, mode: str) -> None:
+    (tmp_path / "clip.mp4").mkdir()
+
+    def plan():
+        return plan_output(
+            tmp_path / "clip.mxf",
+            tmp_path,
+            VideoMetadata(),
+            sort_by_date=False,
+            suffix="",
+            overwrite_mode=mode,
+        )
+
+    if mode == "rename":
+        assert plan().path == tmp_path / "clip-1.mp4"
+    else:
+        with pytest.raises(IsADirectoryError):
+            plan()

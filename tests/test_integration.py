@@ -6,6 +6,8 @@ from pathlib import Path
 
 import pytest
 
+from makeproxies import app
+
 
 @pytest.mark.integration
 @pytest.mark.parametrize(
@@ -22,9 +24,9 @@ def test_cpu_conversion_creates_720p_proxy(
         pytest.skip("FFmpeg and FFprobe are required for the integration test")
 
     project_root = Path(__file__).resolve().parents[1]
-    stem = "source's [A], 100%"
+    stem = "-source's [A], 100%"
     source = tmp_path / f"{stem}.{extension}"
-    output_dir = tmp_path / "output"
+    output_dir = tmp_path / "-output"
     subprocess.run(
         [
             "ffmpeg",
@@ -77,11 +79,9 @@ def test_cpu_conversion_creates_720p_proxy(
     conversion = subprocess.run(
         [
             sys.executable,
-            "main.py",
-            "--input",
-            str(source),
-            "--output",
-            str(output_dir),
+            str(project_root / "main.py"),
+            f"--input={source.name}",
+            f"--output={output_dir.name}",
             "--log-dir",
             str(tmp_path / "logs"),
             *lut_args,
@@ -90,7 +90,7 @@ def test_cpu_conversion_creates_720p_proxy(
             "--codec",
             codec,
         ],
-        cwd=project_root,
+        cwd=tmp_path,
         check=False,
         capture_output=True,
         text=True,
@@ -126,3 +126,28 @@ def test_cpu_conversion_creates_720p_proxy(
     if extension == "mp4":
         assert data["format"]["tags"]["creation_time"].startswith("2026-07-17T12:00:00")
         assert "lut3d=" in (tmp_path / "logs" / "makeproxies.log").read_text()
+
+
+@pytest.mark.integration
+def test_dry_run_rejects_unreadable_clip(tmp_path: Path) -> None:
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg and FFprobe are required")
+    source = tmp_path / "broken.mp4"
+    source.write_bytes(b"invalid camera clip")
+
+    output = tmp_path / "proxies"
+    assert (
+        app.main(
+            [
+                "--input",
+                str(source),
+                "--output",
+                str(output),
+                "--log-dir",
+                str(tmp_path / "logs"),
+                "--dry-run",
+            ]
+        )
+        == 1
+    )
+    assert not output.exists()

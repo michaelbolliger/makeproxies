@@ -18,7 +18,7 @@ binaries.
   FFmpeg command construction.
 - `makeproxies/resources.py` — source versus bundled-resource paths.
 - `tests/` — unit tests and an FFmpeg CPU integration test.
-- `build.py` — PyInstaller build helper; it bundles the default LUT.
+- `build.py` — PyInstaller build helper that bundles locally available Sony LUTs.
 - `.github/workflows/main.yml` — quality checks, platform builds, smoke tests,
   and tag-triggered releases.
 
@@ -28,7 +28,7 @@ Use Python 3.15+ and `uv`. FFmpeg and FFprobe must be available on `PATH` for
 real conversions and the integration test.
 
 ```bash
-uv sync --all-groups
+uv sync --locked --all-groups
 uv run ruff format --check .
 uv run ruff check .
 uv run pytest --cov=makeproxies.media --cov=makeproxies.transcode --cov-fail-under=80
@@ -60,7 +60,7 @@ do not edit them.
   encoder selection, or generated FFmpeg arguments.
 - Preserve the CPU fallback for every platform. Hardware availability reported
   by FFmpeg is not a guarantee that a specific editing machine can use it.
-- The packaged application needs the default LUT to resolve through
+- The packaged application resolves bundled LUTs through
   `resources.bundled_resource`; do not replace `build.py` with a bare
   PyInstaller command that omits the LUT data.
 - Keep source changes formatted with Ruff and do not commit generated binaries,
