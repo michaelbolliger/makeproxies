@@ -1,0 +1,130 @@
+name: Test, build, and release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    name: Quality checks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Install FFmpeg for integration tests
+        run: sudo apt-get update && sudo apt-get install --yes ffmpeg
+
+      - name: Install dependencies
+        run: uv sync --locked --all-groups
+
+      - name: Check release tag matches the app version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: uv run --locked python -c 'import os; from makeproxies import __version__; expected = f"v{__version__}"; actual = os.environ["GITHUB_REF_NAME"]; raise SystemExit(0 if actual == expected else f"Expected tag {expected}, got {actual}")'
+
+      - name: Check formatting
+        run: uv run ruff format --check .
+
+      - name: Lint
+        run: uv run ruff check .
+
+      - name: Test
+        run: uv run pytest --cov=makeproxies.media --cov=makeproxies.transcode --cov-report=term-missing --cov-fail-under=80
+
+  build:
+    name: Build ${{ matrix.artifact_name }}
+    needs: quality
+    if: github.event_name != 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact_name: windows-x64
+            binary_name: makeproxies.exe
+          - os: windows-11-arm
+            artifact_name: windows-arm64
+            binary_name: makeproxies.exe
+          - os: macos-latest
+            artifact_name: macos-arm64
+            binary_name: makeproxies
+          - os: ubuntu-latest
+            artifact_name: linux-amd64
+            binary_name: makeproxies
+          - os: ubuntu-24.04-arm
+            artifact_name: linux-arm64
+            binary_name: makeproxies
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+
+      - name: Set up Python
+        run: uv python install
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Build with PyInstaller
+        run: uv run python build.py
+
+      - name: Smoke-test executable
+        run: uv run python scripts/smoke_package.py
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v7
+        with:
+          name: makeproxies-${{ matrix.artifact_name }}
+          path: dist/${{ matrix.binary_name }}
+
+  release:
+    name: Publish release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download executables
+        uses: actions/download-artifact@v7
+        with:
+          path: release
+
+      - name: Prepare release assets
+        run: |
+          mkdir -p release-assets
+          for executable in release/makeproxies-*/*; do
+            artifact_name="$(basename "$(dirname "$executable")")"
+            file_name="$(basename "$executable")"
+            cp "$executable" "release-assets/${artifact_name}-${file_name}"
+          done
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --verify-tag --generate-notes --draft
+          fi
+          gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber release-assets/*
+          gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false
