@@ -177,6 +177,10 @@ func TestVisualProgressAndCancellation(t *testing.T) {
 
 func TestTUIConversion(t *testing.T) {
 	source, output, ffprobe := mediaFixture(t)
+	modified := time.Date(2023, 11, 5, 14, 30, 0, 0, time.Local)
+	if err := os.Chtimes(source, modified, modified); err != nil {
+		t.Fatal(err)
+	}
 	u := testUI(t, filepath.Dir(source))
 	press(u, tcell.KeyEnter, tcell.KeyEnd, tcell.KeyEnter)
 	typeText(u, "3nproxies")
@@ -187,12 +191,12 @@ func TestTUIConversion(t *testing.T) {
 	}
 	typeText(u, "70_Proxy")
 	press(u, tcell.KeyEnter)
-	typeText(u, "4r")
+	typeText(u, "49r")
 	report := completeJob(t, u)
 	if u.exitCode != 0 || !strings.Contains(report, "Converted 1") {
 		t.Fatalf("run failed: %s", report)
 	}
-	proxy, err := probe(context.Background(), ffprobe, filepath.Join(output, "source_Proxy.mp4"))
+	proxy, err := probe(context.Background(), ffprobe, filepath.Join(output, "2023-11-05", "source_Proxy.mp4"))
 	if err != nil || proxy.video.Codec != "h264" || proxy.video.Width != 1280 || proxy.video.Height != 720 {
 		t.Fatalf("unexpected proxy: %+v, %v", proxy, err)
 	}

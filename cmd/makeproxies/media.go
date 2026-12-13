@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type stream struct {
@@ -34,7 +35,32 @@ type clip struct {
 	video                  stream
 	audioCodecs            []string
 	timecode, created, lut string
+	folderDate             string
 	seconds                float64
+}
+
+// Prefer the camera's calendar day over a UTC timestamp near midnight.
+// A modification date can guide sorting but must never replace creation_time
+// in the proxy's metadata.
+func embeddedDate(format, video map[string]string) string {
+	for _, key := range []string{"com.apple.quicktime.creationdate", "original_creation_time", "creation_time", "date", "modification_date"} {
+		for _, tags := range []map[string]string{format, video} {
+			for name, value := range tags {
+				if !strings.EqualFold(name, key) {
+					continue
+				}
+				value = strings.TrimSpace(value)
+				if len(value) < len(time.DateOnly) {
+					continue
+				}
+				day, err := time.Parse(time.DateOnly, value[:len(time.DateOnly)])
+				if err == nil && day.Year() > 0 {
+					return day.Format(time.DateOnly)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func tool(name string) (string, error) {
@@ -93,6 +119,7 @@ func probe(ctx context.Context, ffprobe, path string) (clip, error) {
 		return c, fmt.Errorf("no video stream")
 	}
 	c.seconds, _ = strconv.ParseFloat(result.Format.Duration, 64)
+	c.folderDate = embeddedDate(result.Format.Tags, c.video.Tags)
 	c.created = result.Format.Tags["creation_time"]
 	if c.created == "" {
 		c.created = c.video.Tags["creation_time"]

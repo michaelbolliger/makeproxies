@@ -194,10 +194,17 @@ func (b *batch) prepare(ctx context.Context, index int, file string) (conversion
 	if err != nil {
 		return job, false, err
 	}
-	if o.sort && len(c.created) >= 10 {
-		if date, err := time.Parse("2006-01-02", c.created[:10]); err == nil {
-			job.base = filepath.Join(b.dir, date.Format("2006-01-02"), name)
+	if o.sort {
+		date := c.folderDate
+		if date == "" {
+			info, err := os.Stat(file)
+			if err != nil {
+				return job, false, err
+			}
+			date = info.ModTime().Local().Format(time.DateOnly)
+			b.logger.Printf("%s: no usable embedded date, using file modification date %s", file, date)
 		}
+		job.base = filepath.Join(b.dir, date, name)
 	}
 	if !o.noLUT {
 		c.lut = findLUT(o, file, b.stderr)

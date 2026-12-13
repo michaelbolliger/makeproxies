@@ -57,7 +57,7 @@ func run(ctx context.Context, args []string, input io.Reader, out, stderr io.Wri
 	flags.BoolVar(&o.dry, "dry-run", false, "Print the planned FFmpeg command")
 	flags.BoolVar(&o.dry, "n", false, "Alias for --dry-run")
 	flags.BoolVar(&o.cpu, "cpu", false, "Alias for --mode cpu")
-	flags.BoolVar(&o.sort, "sort-by-date", false, "Group proxies by creation date")
+	flags.BoolVar(&o.sort, "sort-by-date", false, "Group proxies in YYYY-MM-DD folders by recording date, falling back to modification date")
 	flags.BoolVar(&o.tui, "tui", false, "Open the interactive terminal interface")
 	flags.BoolVar(&o.version, "version", false, "Print the version")
 	if err := flags.Parse(args); err != nil {
