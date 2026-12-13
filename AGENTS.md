@@ -1,67 +1,52 @@
 # Makeproxies – Codex Guide
 
-## Project purpose
-
-Makeproxies is a cross-platform Python CLI for converting `.mxf` and `.mp4`
-camera footage into 1280×720 MP4 editing proxies. It uses FFmpeg/FFprobe for
-media processing, Rich for terminal progress, and PyInstaller for standalone
-binaries.
+Makeproxies is a cross-platform Go CLI and terminal interface for converting
+MXF and MP4 camera footage to 1280×720 MP4 editing proxies. It uses tcell for
+the terminal interface and runs FFmpeg and FFprobe as external processes.
 
 ## Code layout
 
-- `main.py` — minimal PyInstaller-compatible entry point.
-- `makeproxies/app.py` — CLI parsing, input discovery, progress UI, job
-  orchestration, logging, and exit statuses.
-- `makeproxies/media.py` — FFprobe metadata extraction and Sony S-Log3/
-  S-Gamut3 marker detection.
-- `makeproxies/transcode.py` — encoder selection, output-path planning, and
-  FFmpeg command construction.
-- `makeproxies/resources.py` — source versus bundled-resource paths.
-- `tests/` — unit tests and an FFmpeg CPU integration test.
-- `build.py` — PyInstaller build helper that bundles locally available Sony LUTs.
-- `.github/workflows/main.yml` — quality checks, platform builds, smoke tests,
-  and tag-triggered releases.
+The application and tests live in `cmd/makeproxies/`.
+
+- `main.go` handles CLI options, input discovery and output naming.
+- `batch.go` manages parallel jobs, reservations, FFmpeg retries and publication.
+- `logging.go` handles per-batch logs, custom log folders and retention.
+- `media.go` probes metadata and detects Sony S-Log3 and S-Gamut3 markers.
+- `pipeline.go` selects codecs and builds FFmpeg commands.
+- `tui.go`, `browser.go`, `screen.go` and `jobs.go` handle keyboard input,
+  file browsing, rendering and per-clip progress.
+- `.github/workflows/main.yml` tests the CLI and terminal interface, builds
+  platform binaries and packages tagged releases with source and licenses.
 
 ## Development workflow
 
-Use Python 3.15+ and `uv`. FFmpeg and FFprobe must be available on `PATH` for
-real conversions and the integration test.
+Use Go 1.23 or later. Install FFmpeg with libx264 and libx265 and put both
+FFmpeg and FFprobe on PATH to run the integration tests. The full suite
+generates its own media. CI uses CPU encoding and simulated terminal input.
 
-```bash
-uv sync --locked --all-groups
-uv run ruff format --check .
-uv run ruff check .
-uv run pytest --cov=makeproxies.media --cov=makeproxies.transcode --cov-fail-under=80
+```sh
+gofmt -l cmd
+go mod tidy -diff
+go mod verify
+go vet ./...
+go test -short ./...
+go test -race -cover ./...
+CGO_ENABLED=0 go build -trimpath -o dist/makeproxies ./cmd/makeproxies
+./dist/makeproxies --version
+./dist/makeproxies --help
 ```
-
-Run the integration test with the rest of the suite; it generates a tiny media
-fixture at test time and does not require committed video assets. Hardware
-encoders are deliberately not exercised in CI because runners do not reliably
-provide the required GPUs.
-
-Build and smoke-test the local executable with:
-
-```bash
-uv run python build.py
-uv run python scripts/smoke_package.py
-```
-
-The generated `build/` and `dist/` directories are disposable build outputs;
-do not edit them.
 
 ## Change guidelines
 
-- Keep CLI behaviour and README documentation aligned. In particular,
-  `--dry-run` must print the FFmpeg command and must not create output files or
-  output folders (writing logs is expected).
-- Keep `makeproxies.__version__` and `project.version` in `pyproject.toml` in
-  sync. The test suite enforces this.
-- Add or update tests whenever changing metadata handling, output naming,
-  encoder selection, or generated FFmpeg arguments.
-- Preserve the CPU fallback for every platform. Hardware availability reported
-  by FFmpeg is not a guarantee that a specific editing machine can use it.
-- The packaged application resolves bundled LUTs through
-  `resources.bundled_resource`; do not replace `build.py` with a bare
-  PyInstaller command that omits the LUT data.
-- Keep source changes formatted with Ruff and do not commit generated binaries,
-  logs, or test media.
+- Keep the CLI, TUI and README aligned. The version constant in `main.go`
+  must match the release tag without the initial v.
+- Preserve dry runs. Print the planned FFmpeg commands and write logs outside
+  the output folder. Do not create proxy files or output directories.
+- Reserve sources and planned destinations before parallel encodes. Publish
+  only completed files and respect late destination collisions.
+- Keep automatic CPU fallback on every platform. Hardware availability in
+  FFmpeg does not guarantee support for a particular clip or device.
+- Update tests for changes to metadata, output naming, encoder selection,
+  FFmpeg arguments, concurrency, logging or terminal interactions.
+- Format Go source with gofmt. Keep generated binaries, logs, local Sony LUTs
+  and test media out of version control.

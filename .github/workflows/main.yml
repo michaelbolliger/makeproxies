@@ -22,34 +22,59 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
-
-      - name: Set up Python
-        run: uv python install
-
-      - name: Install FFmpeg for integration tests
-        run: sudo apt-get update && sudo apt-get install --yes ffmpeg
-
-      - name: Install dependencies
-        run: uv sync --locked --all-groups
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
 
       - name: Check release tag matches the app version
         if: startsWith(github.ref, 'refs/tags/v')
-        run: uv run --locked python -c 'import os; from makeproxies import __version__; expected = f"v{__version__}"; actual = os.environ["GITHUB_REF_NAME"]; raise SystemExit(0 if actual == expected else f"Expected tag {expected}, got {actual}")'
+        run: test "$GITHUB_REF_NAME" = "v$(go run ./cmd/makeproxies --version)"
 
-      - name: Check formatting
-        run: uv run ruff format --check .
+      - name: Check formatting and dependencies
+        run: |
+          test -z "$(gofmt -l cmd)"
+          go mod tidy -diff
+          go mod verify
+          go vet ./...
 
-      - name: Lint
-        run: uv run ruff check .
+  test:
+    name: Test CLI and TUI on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
 
-      - name: Test
-        run: uv run pytest --cov=makeproxies.media --cov=makeproxies.transcode --cov-report=term-missing --cov-fail-under=80
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+
+      - name: Run unit and simulated terminal tests
+        run: go test -short -v ./...
+
+      - name: Install FFmpeg and FFprobe
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes ffmpeg
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Run full suite with CPU conversions and race detection
+        if: runner.os == 'Linux'
+        run: go test -race -cover -v ./...
 
   build:
     name: Build ${{ matrix.artifact_name }}
-    needs: quality
+    needs: [quality, test]
     if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
@@ -84,20 +109,20 @@ jobs:
             /*
             !/lut/
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
 
-      - name: Set up Python
-        run: uv python install
-
-      - name: Install dependencies
-        run: uv sync --locked
-
-      - name: Build with PyInstaller
-        run: uv run python build.py
-
-      - name: Smoke-test executable
-        run: uv run python scripts/smoke_package.py
+      - name: Build and smoke-test Go executable
+        shell: bash
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go build -trimpath -o "dist/${{ matrix.binary_name }}" ./cmd/makeproxies
+          "./dist/${{ matrix.binary_name }}" --help
+          "./dist/${{ matrix.binary_name }}" --version
 
       - name: Upload executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -116,6 +141,16 @@ jobs:
       contents: write
 
     steps:
+      - name: Checkout release source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version: stable
+
       - name: Download executables
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -124,15 +159,32 @@ jobs:
       - name: Prepare release assets
         run: |
           mkdir -p release-assets
+          go mod vendor
+          tar -czf release-assets/makeproxies-source.tar.gz \
+            LICENSE README.md go.mod go.sum cmd vendor .github/workflows/main.yml
+          go_root="$(go env GOROOT)"
+          {
+            if [[ -f "$go_root/LICENSE" ]]; then
+              cat "$go_root/LICENSE"
+            else
+              # Homebrew installs the license one level above libexec.
+              cat "$go_root/../LICENSE"
+            fi
+            find vendor -type f -name 'LICENSE*' -print | sort | while read -r notice; do
+              printf '\n\n%s\n\n' "$notice"
+              cat "$notice"
+            done
+          } > THIRD-PARTY-NOTICES.txt
           for executable in release/makeproxies-*/*; do
             artifact_name="$(basename "$(dirname "$executable")")"
             file_name="$(basename "$executable")"
             cp "$executable" "release-assets/${artifact_name}-${file_name}"
             if [[ "$file_name" == *.exe ]]; then
-              zip -jq "release-assets/${artifact_name}.zip" "$executable"
+              zip -jq "release-assets/${artifact_name}.zip" "$executable" LICENSE README.md THIRD-PARTY-NOTICES.txt
             else
               chmod 755 "$executable"
-              tar -czf "release-assets/${artifact_name}.tar.gz" -C "$(dirname "$executable")" "$file_name"
+              tar -czf "release-assets/${artifact_name}.tar.gz" LICENSE README.md THIRD-PARTY-NOTICES.txt \
+                -C "$(dirname "$executable")" "$file_name"
             fi
           done
 
@@ -146,7 +198,11 @@ jobs:
               exit 0
             fi
           else
-            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --verify-tag --generate-notes --draft
+            release_flags=(--verify-tag --generate-notes --draft)
+            if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+              release_flags+=(--prerelease)
+            fi
+            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" "${release_flags[@]}"
           fi
           gh release upload "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --clobber release-assets/*
           gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --draft=false

@@ -1,98 +1,95 @@
-# Makeproxies
+# Makeproxies 0.3.0-beta
 
-Makeproxies converts MXF and MP4 camera footage into 1280×720 editing proxies on macOS, Windows and Linux. Point the CLI at one clip, a folder or a camera card.
+Makeproxies converts MXF and MP4 camera footage into 1280×720 editing proxies. The Go beta runs on macOS, Windows and Linux and includes a full-screen terminal interface.
 
-## Quick start
+## Install and run
 
-1. Open **Releases** on the project's GitHub page and download the archive for your computer. Extract it into a writable folder. The archive contains `makeproxies` on macOS/Linux or `makeproxies.exe` on Windows. For an older release with only a raw executable, rename it to that name. On macOS/Linux, give the raw file execute permission with `chmod +x ./makeproxies`.
-2. Install FFmpeg and FFprobe. Makeproxies looks for each tool on your `PATH` first, then beside the downloaded executable. A full FFmpeg build with `libx264` supports H.264 CPU encoding. For H.265 CPU encoding, it also needs `libx265`. [FFmpeg downloads](https://ffmpeg.org/download.html)
-3. Open a terminal in the extracted folder. Replace `./camera-card` below with your footage folder. Preview the batch, then run the conversion. In PowerShell, use `./makeproxies.exe` in place of `./makeproxies`.
+Download the archive for your platform from GitHub Releases. Install FFmpeg and FFprobe separately or place both executables beside Makeproxies. Makeproxies checks that directory first and then searches PATH. Choose a build with `libx265` for the default HEVC CPU fallback and `libx264` for H.264. [FFmpeg downloads](https://ffmpeg.org/download.html)
+
+On macOS, install a build with the `scale_vt` filter, VideoToolbox video encoders and the AudioToolbox AAC encoder (`aac_at`). Homebrew provides `ffmpeg-full`. [Homebrew formula](https://formulae.brew.sh/formula/ffmpeg-full)
 
 ```sh
+./makeproxies --tui
 ./makeproxies --root-input "./camera-card" --output "./proxies" --dry-run
 ./makeproxies --root-input "./camera-card" --output "./proxies"
 ```
 
-A clip named `A001.mxf` produces `./proxies/A001.mp4`. To convert just one clip, use `--input "./camera-card/A001.mxf"`. For a batch that contains clips with the same filename stem, add `--overwrite rename` to keep them all.
+In PowerShell, use `./makeproxies.exe`. Launching the app in a terminal without arguments opens the full interface. Pass `--tui` with CLI options to prefill the settings.
 
-| Computer | Release archive |
-| --- | --- |
-| macOS, Apple silicon | `makeproxies-macos-arm64.tar.gz` |
-| Windows, Intel or AMD x64 | `makeproxies-windows-x64.zip` |
-| Windows, ARM64 | `makeproxies-windows-arm64.zip` |
-| Linux, Intel or AMD x64 | `makeproxies-linux-amd64.tar.gz` |
-| Linux, ARM64 | `makeproxies-linux-arm64.tar.gz` |
+## Using the terminal interface
 
-For macOS with Homebrew, `brew install ffmpeg-full` installs both tools. In the terminal you use for conversion, run `export PATH="$(brew --prefix ffmpeg-full)/bin:$PATH"` to select this build. [Homebrew formula](https://formulae.brew.sh/formula/ffmpeg-full)
+Move with ↑ and ↓ or Tab. Press Enter to open a browser or change a setting. Each row also has a shortcut.
 
-On Windows x64 with WinGet, run `winget install --id Gyan.FFmpeg --exact`, then open a new terminal. On Ubuntu, run `sudo apt update && sudo apt install ffmpeg`. For a PATH installation, verify both tools with `ffmpeg -version` and `ffprobe -version`. [WinGet package](https://github.com/microsoft/winget-pkgs/tree/master/manifests/g/Gyan/FFmpeg)
+1. Press **1** to browse for an MP4, MXF or source folder. Enter opens folders. Select **Use this folder** to process the current directory. Press **2** to include subfolders.
+2. Press **3** to choose the output directory. Press **n** and enter a name for a new folder. Makeproxies creates it when it starts encoding.
+3. Use **4–9** to configure the codec, video pipeline, existing files, overlays, Sony LUT processing and date folders. Press **l** (lowercase L) to choose a custom `.cube` or restore automatic lookup. Press **0** to edit the filename suffix.
+4. Press **j** to enter the number of parallel jobs. Press **g** to choose a log folder or **v** to toggle verbose logging.
+5. Press **r** to start. The upper bar combines progress across the batch. Each active clip has a progress bar with speed and estimated time remaining when available. The stage indicators show the selected pipeline. **VT** means VideoToolbox and **AT** means AudioToolbox.
+6. Press **d** to toggle the detailed log. Use the arrows or Page Up and Page Down to scroll. Press **Esc** on the progress screen to cancel the batch. Completed proxies stay in place. After a run, press **Enter** to return to settings or **q** to quit.
 
-### Run from source
+Use `--dry-run` or `-n` on the command line to print planned FFmpeg commands without creating proxies or output directories. Dry runs still write logs outside the output folder. This flag takes precedence over `--tui`.
 
-To run from a source checkout, install uv and put FFmpeg and FFprobe on your `PATH`. The checkout specifies Python 3.15. [uv installation](https://docs.astral.sh/uv/getting-started/installation/)
+In any browser, **←** goes up a folder, **~** jumps home, **g** accepts a typed or pasted path and **Esc** goes back. Relative paths start in the displayed folder. On Windows, use **g** to switch drives. In a text field, **Ctrl+U** clears the value.
 
-```sh
-uv python install
-uv run --locked main.py --help
-uv run --locked main.py --input "./clip.mxf" --output "./proxies"
-```
-
-## What the proxy contains
-
-- Both video codecs produce 8-bit 4:2:0 proxies. Video fits a 1280×720 frame with square pixels and black padding as needed. H.264 is the default. Use `--codec hevc` for H.265.
-- All audio streams are mixed to mono and delivered as two-channel AAC. A video-only source produces a video-only proxy.
-- The proxy preserves usable source timecode and creation time. When FFmpeg includes `drawtext`, the picture also shows the clip name and running timecode (or `UNKNOWN` when unavailable). Use `--no-overlays` for a clean picture.
-- Matching Sony S-Log3 footage can be converted to the s709 look using the LUTs below.
-- Makeproxies tries VideoToolbox on macOS, NVENC or QSV on Linux, and NVENC, QSV or AMF on Windows when FFmpeg lists those encoders. A failed hardware encode is retried on the CPU. Use `--cpu` to select software encoding from the start.
-
-### Optional Sony s709 setup
-
-Download the [s709 cubes from Sony](https://pro.sony/de_CH/product-resources/knowledge-panel/s709-monitor-look-white-paper). Put the appropriate file in a `lut/` folder beside the executable, or in `<checkout>/lut/` when running from source.
-
-| Source profile | LUT filename |
-| --- | --- |
-| S-Log3 / S-Gamut3.Cine | `SL3SG3Ctos709.cube` |
-| S-Log3 / S-Gamut3 | `SL3SG3tos709.cube` |
-
-Makeproxies looks for embedded profile markers near the start and end of each clip and applies the corresponding LUT to the proxy. Marker availability varies by camera and recording format. If the profile is detected and the LUT is missing, Makeproxies prints a warning and continues without colour conversion. Use `--lut-file FILE` to override the lookup for matching footage, or `--no-lut` to skip the profile scan and colour conversion.
-
-The release workflow builds the executable without Sony LUT files. A local build includes any of the named LUTs present in `<checkout>/lut/` at build time.
-
-## Batch behavior
-
-Use `--input PATH` for one clip or one directory level, or `--root-input DIR` to include subdirectories. With neither option, Makeproxies uses an `input/` folder beside the script or binary and creates it if needed on a normal run. The default output is `output/` beside the script or binary. Paths you pass explicitly are relative to your current directory unless they are absolute.
-
-The proxy defaults to the source filename stem plus `.mp4`. Outputs share a single directory unless you use `--sort-by-date`, which places clips with usable creation dates in `YYYY-MM-DD/` folders. Use `--suffix _Proxy` to distinguish proxies by name. When the output directory is a subfolder of the input directory, recursive discovery skips its contents.
-
-| Option | Effect |
-| --- | --- |
-| `--overwrite skip` | Leave existing output in place (default). On a normal run without date sorting, a known destination can be skipped before probing the source. |
-| `--overwrite rename` | Add `-1`, `-2`, and so on to keep both clips. Useful for cards with reused clip names. |
-| `--overwrite overwrite` | Replace an existing proxy after successful encoding. Source files and other jobs in the same batch are protected. |
-| `--dry-run` / `-n` | Show the FFmpeg command planned for each eligible clip. Clips that FFprobe cannot read or that have no video stream count as failures. The command uses PowerShell syntax on Windows and POSIX shell syntax on macOS/Linux. Logs are still written. |
-| `--log-dir DIR` | Choose where to write `makeproxies.log`. Default logs use timestamp folders under `logs/` beside the app. |
-| `--verbose` | Include probe metadata in the log. |
-| `--clear-all-logs` | Delete the default `logs/` directory and exit. |
-
-If another process creates the destination during encoding, `skip` keeps that file and `rename` saves the finished proxy under the next available name.
-
-A normal batch runs one FFmpeg process at a time. For a long batch, try `--jobs 2` on representative clips and compare total elapsed time with `--jobs 1`. Workers share disk bandwidth, CPU cores and any hardware encoder, so the fastest setting depends on the workstation and storage.
-
-Run `--help` for all flags and `--version` to identify your build. The terminal summary counts converted, skipped, and failed clips. An unsupported file passed to `--input` or a failed conversion returns a nonzero exit code. A directory with no supported clips exits successfully.
-
-## Development
+## Parallel jobs and logs
 
 ```sh
-uv sync --locked --all-groups
-uv run ruff format --check .
-uv run ruff check .
-uv run pytest --cov=makeproxies.media --cov=makeproxies.transcode --cov-fail-under=80
-uv run python build.py
-uv run python scripts/smoke_package.py
+./makeproxies --root-input ./camera-card --output ./proxies --jobs 2 --overwrite rename
+./makeproxies --input clip.mxf --log-dir ./reports --verbose
 ```
 
-The build writes a single executable to `dist/`. Tests use generated media, and GitHub Actions builds and smoke tests the release binaries. GPU encoding and relinking in a specific video editor should be checked on the target workstation with a short clip.
+- `--jobs N` or `-j N` limits simultaneous conversions. The default is one. Clips reserve names in discovery order, so numbered names stay predictable even when conversions finish out of order.
+- Each batch writes `logs/YYYYMMDD_HHMMSS/makeproxies.log` beside the executable. Runs starting in the same second get separate folders. Normal runs with automatic logging remove default logs older than 14 days.
+- `--log-dir DIR` appends to `DIR/makeproxies.log`. In the log browser, **n** sets a new folder and **a** restores automatic logging. The details screen shows the current log path.
+- `--verbose` includes probe metadata and FFmpeg commands in the file log.
+- `--clear-all-logs` clears default Makeproxies logs and exits. In settings, press **c** and confirm with **y**. Cleanup leaves custom log folders and unrelated files alone.
+
+## Video pipelines
+
+| Mode | Behavior |
+| --- | --- |
+| `auto` | Prefers VideoToolbox on macOS, NVENC or QSV on Linux and NVENC, QSV or AMF on Windows. Retries with software video when needed. |
+| `hardware` | Requires VideoToolbox decode, scaling and encode on macOS. Disables overlays. Incompatible sources and jobs requiring padding or a LUT are reported as failures. |
+| `cpu` | Uses software video decoding, filtering and encoding. Also available as `--cpu`. |
+
+On macOS, compatible 16:9 clips can stay in `videotoolbox_vld` from decoding through `scale_vt` and encoding. The app uses `transpose_vt` for supported rotations. For padding, overlays or a Sony LUT, it scales first on VideoToolbox and transfers the smaller frames to software filters. HEVC uses the Main profile for 8-bit proxies, including when the source is 10-bit.
+
+In auto mode, if the source requires software decoding, Makeproxies can upload frames to VideoToolbox for scaling and encoding. If hardware scaling or encoding fails, it tries the available stages separately before falling back to CPU video. Hardware support depends on the source, Mac and FFmpeg build.
+
+```sh
+./makeproxies --input clip.mp4 --output proxies --mode hardware
+./makeproxies --input clip.mxf --output proxies --mode auto --no-overlays
+```
+
+## Proxy options
+
+- HEVC is the default. Use `--codec h264` for H.264. The software filter path preserves aspect ratio and adds black padding where necessary.
+- Audio streams are mixed to mono by FFmpeg and delivered as two-channel AAC. On macOS, Makeproxies uses AudioToolbox decoders for supported source audio and `aac_at` for encoding whenever the FFmpeg build provides them. Other codecs and builds use FFmpeg’s default audio codecs as needed. If AudioToolbox fails, Makeproxies retries the same video pipeline with FFmpeg audio. AudioToolbox selection is independent of video mode. Video-only clips remain video-only. The MP4 preserves usable timecode and creation time.
+- On macOS, proxies default to a clean picture. Press **7** or use `--overlays` to show the clip name and timecode. On Windows and Linux, overlays default to on. They require FFmpeg’s `drawtext` filter. Use `--no-overlays` to disable them.
+- Use `--input` for a clip or one directory level and `--root-input` to recurse. With no paths specified, CLI batches use `input/` and `output/` relative to the current directory.
+- Use `--overwrite skip` (default), `--overwrite rename` for numbered filenames, or `--overwrite overwrite` to replace existing proxies after encoding. The first two modes use hard links to publish finished files without clobbering another process's output and need a filesystem that supports them. Use `--sort-by-date` to group by creation date and `--suffix _Proxy` to change output names.
+
+### Optional Sony s709 LUTs
+
+Place Sony's `SL3SG3Ctos709.cube` for S-Gamut3.Cine and `SL3SG3tos709.cube` for S-Gamut3 in `lut/` beside the executable or in the current directory. Makeproxies detects the source profile from embedded markers. Use `--lut-file FILE` to override the lookup for matching footage, or `--no-lut` to disable it. [Sony s709 resources](https://pro.sony/de_CH/product-resources/knowledge-panel/s709-monitor-look-white-paper)
+
+## Build and test
+
+```sh
+go test -short ./...
+go test -race -cover ./...
+go vet ./...
+go build -trimpath -o dist/makeproxies ./cmd/makeproxies
+```
+
+Use Go 1.23 or later. The short suite includes simulated terminal input and file browsing. GitHub Actions runs it on macOS, Windows and Linux. The full suite generates test footage with FFmpeg and exercises CPU conversion through the CLI and TUI. Linux CI runs this suite with race detection before release builds.
 
 ## License
 
-Makeproxies code is available under the [MIT License](LICENSE). Sony supplies its LUTs under its own terms.
+Copyright © 2026 Michael Bolliger
+
+You may redistribute and modify Makeproxies under the [GNU General Public License](LICENSE), version 3 or any later version published by the Free Software Foundation (`GPL-3.0-or-later`). Makeproxies comes without warranty.
+
+Starting with 0.3.0-beta, each release includes a `makeproxies-source.tar.gz` archive with the Go source, dependencies and build workflow. Extract it and run `go build -mod=vendor -trimpath -o dist/makeproxies ./cmd/makeproxies` to build offline with Go installed.
+
+FFmpeg, FFprobe, Go dependencies and Sony LUTs retain their respective licenses.

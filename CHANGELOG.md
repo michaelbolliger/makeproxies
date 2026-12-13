@@ -5,6 +5,15 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project uses [Semantic Versioning](https://semver.org/).
 
+## [0.3.0-beta]
+
+- Complete the move to Go with parallel conversions, per-clip progress, persistent logs and log cleanup in the CLI and TUI.
+- License Makeproxies under the GNU GPL version 3 or later (`GPL-3.0-or-later`).
+- Rewrite the converter in Go and add a full-screen terminal interface for browsing clips, folders and LUTs, configuring jobs and monitoring or cancelling conversions. Show batch and clip progress, speed, estimated time left and per-clip results. Keep command previews available through CLI dry runs.
+- Default to HEVC, with overlays off by default on macOS. Use VideoToolbox for supported decoding, rotation, scaling and encoding stages, including mixed hardware and software paths.
+- Use AudioToolbox for supported audio decoding and AAC encoding on macOS, with FFmpeg audio fallback.
+- Build standalone Go executables for macOS, Windows and Linux. Use external FFmpeg and FFprobe executables.
+
 ## [0.2.1] - 2026-11-28
 
 - Ship archives that extract to the executable name used in the quick start. Packaged installs can use FFmpeg and FFprobe from PATH or beside the executable.
