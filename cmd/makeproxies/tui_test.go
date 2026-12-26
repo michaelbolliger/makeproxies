@@ -20,7 +20,7 @@ func testUI(t *testing.T, dir string) *ui {
 	}
 	screen.SetSize(80, 24)
 	u := &ui{screen: screen, opts: options{
-		input: dir, output: dir, jobs: 1, codec: defaultCodec, mode: "auto", overwrite: "skip",
+		input: dir, output: dir, logDir: filepath.Join(dir, "test-logs"), jobs: 1, size: defaultSize, xocn: "off", codec: defaultCodec, mode: "auto", overwrite: "skip",
 	}}
 	t.Cleanup(func() {
 		u.stop()
@@ -191,13 +191,13 @@ func TestTUIConversion(t *testing.T) {
 	}
 	typeText(u, "70_Proxy")
 	press(u, tcell.KeyEnter)
-	typeText(u, "49r")
+	typeText(u, "s49r")
 	report := completeJob(t, u)
 	if u.exitCode != 0 || !strings.Contains(report, "Converted 1") {
 		t.Fatalf("run failed: %s", report)
 	}
 	proxy, err := probe(context.Background(), ffprobe, filepath.Join(output, "2023-11-05", "source_Proxy.mp4"))
-	if err != nil || proxy.video.Codec != "h264" || proxy.video.Width != 1280 || proxy.video.Height != 720 {
+	if err != nil || proxy.video.Codec != "h264" || proxy.video.Width != 1920 || proxy.video.Height != 1080 {
 		t.Fatalf("unexpected proxy: %+v, %v", proxy, err)
 	}
 	press(u, tcell.KeyEnter)

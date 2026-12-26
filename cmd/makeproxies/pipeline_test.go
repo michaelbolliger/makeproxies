@@ -174,7 +174,7 @@ func mediaFixture(t *testing.T) (source, output, ffprobe string) {
 
 func TestCPUIntegration(t *testing.T) {
 	source, output, ffprobe := mediaFixture(t)
-	args := []string{"--input", source, "--output", output, "--cpu", "--no-overlays"}
+	args := []string{"--input", source, "--output", output, "--cpu", "--no-overlays", "--log-dir", filepath.Dir(source)}
 	var log bytes.Buffer
 	ctx := context.Background()
 	if code := run(ctx, append(slices.Clone(args), "--tui", "--dry-run"), strings.NewReader(""), &log, &log); code != 0 {
@@ -196,4 +196,14 @@ func TestCPUIntegration(t *testing.T) {
 	if proxy.video.Codec != "hevc" || proxy.video.Width != 1280 || proxy.video.Height != 720 || proxy.video.PixelFormat != "yuv420p" || len(proxy.audioCodecs) != 1 || proxy.audioCodecs[0] != "aac" {
 		t.Fatalf("unexpected proxy metadata: %#v", proxy)
 	}
+}
+
+func plans(o options, c clip, platform, encoders, filters, accelerators string) []pipeline {
+	f := features{encoders: listed(encoders), filters: listed(filters), accelerators: listed(accelerators)}
+	return f.plans(o, c, platform)
+}
+
+func selectAudio(platform string, codecs []string, encoders, decoders string) audioPipeline {
+	f := features{encoders: listed(encoders), decoders: listed(decoders)}
+	return f.selectAudio(platform, codecs)
 }

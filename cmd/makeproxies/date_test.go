@@ -51,7 +51,7 @@ func TestMXFDateFolders(t *testing.T) {
 		t.Fatalf("MXF fixture: %v: %s", err, data)
 	}
 	ctx := context.Background()
-	args := []string{"--input", mxf, "--output", output, "--sort-by-date", "--cpu", "--codec", "h264", "--no-overlays"}
+	args := []string{"--input", mxf, "--output", output, "--sort-by-date", "--cpu", "--codec", "h264", "--no-overlays", "--log-dir", filepath.Dir(source)}
 	want := filepath.Join(output, "2024-11-17", "camera.mp4")
 	var report bytes.Buffer
 	if code := run(ctx, append(args, "--dry-run"), nil, &report, &report); code != 0 || !strings.Contains(report.String(), want) {

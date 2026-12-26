@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -15,6 +14,10 @@ import (
 )
 
 type stream struct {
+	FieldOrder    string `json:"field_order"`
+	Duration      string `json:"duration"`
+	Rate          string `json:"r_frame_rate"`
+	Frames        string `json:"nb_frames"`
 	Type          string `json:"codec_type"`
 	Codec         string `json:"codec_name"`
 	PixelFormat   string `json:"pix_fmt"`
@@ -32,6 +35,8 @@ type stream struct {
 }
 
 type clip struct {
+	xocn, videoInput       string
+	expectedFrames         int
 	video                  stream
 	audioCodecs            []string
 	timecode, created, lut string
@@ -63,20 +68,6 @@ func embeddedDate(format, video map[string]string) string {
 	return ""
 }
 
-func tool(name string) (string, error) {
-	executable, err := os.Executable()
-	if err == nil {
-		if filepath.Ext(executable) == ".exe" {
-			name += ".exe"
-		}
-		candidate := filepath.Join(filepath.Dir(executable), name)
-		if path, err := exec.LookPath(candidate); err == nil {
-			return path, nil
-		}
-	}
-	return exec.LookPath(name)
-}
-
 func localInput(path string) []string {
 	format := "mov"
 	if strings.EqualFold(filepath.Ext(path), ".mxf") {
@@ -89,13 +80,10 @@ var timecodePattern = regexp.MustCompile(`^[0-9]{2}:[0-5][0-9]:[0-5][0-9][:;][0-
 
 func probe(ctx context.Context, ffprobe, path string) (clip, error) {
 	args := []string{"-v", "error", "-show_streams", "-show_format", "-of", "json"}
-	data, err := exec.CommandContext(ctx, ffprobe, append(args, append(localInput(path), path)...)...).Output()
+	data, err := capture(ctx, 30*time.Second, 8<<20, ffprobe, append(args, append(localInput(path), path)...)...)
 	var c clip
 	if err != nil {
-		if failure, ok := err.(*exec.ExitError); ok {
-			return c, fmt.Errorf("ffprobe: %s", strings.TrimSpace(string(failure.Stderr)))
-		}
-		return c, err
+		return c, fmt.Errorf("ffprobe: %w", err)
 	}
 	var result struct {
 		Streams []stream
@@ -118,7 +106,10 @@ func probe(ctx context.Context, ffprobe, path string) (clip, error) {
 	if c.video.Type == "" {
 		return c, fmt.Errorf("no video stream")
 	}
-	c.seconds, _ = strconv.ParseFloat(result.Format.Duration, 64)
+	c.seconds, _ = strconv.ParseFloat(c.video.Duration, 64)
+	if c.seconds <= 0 {
+		c.seconds, _ = strconv.ParseFloat(result.Format.Duration, 64)
+	}
 	c.folderDate = embeddedDate(result.Format.Tags, c.video.Tags)
 	c.created = result.Format.Tags["creation_time"]
 	if c.created == "" {
@@ -137,8 +128,19 @@ func probe(ctx context.Context, ffprobe, path string) (clip, error) {
 			break
 		}
 	}
+	if strings.EqualFold(filepath.Ext(path), ".mxf") {
+		inspectSony(&c, path)
+	}
+	if c.xocn == "" && (c.video.Codec == "" || c.video.Codec == "unknown") {
+		return c, fmt.Errorf("unrecognized video codec in %s", filepath.Base(path))
+	}
 	return c, nil
 }
+
+const (
+	sonyCine  = "SL3SG3Ctos709.cube"
+	sonyGamut = "SL3SG3tos709.cube"
+)
 
 func sonyLUT(path string) string {
 	f, err := os.Open(path)
@@ -151,23 +153,33 @@ func sonyLUT(path string) string {
 		return ""
 	}
 	const window = 5 * 1024 * 1024
-	first := make([]byte, window)
-	n, _ := f.ReadAt(first, 0)
-	data := bytes.ToLower(first[:n])
-	if info.Size() > window {
-		offset := max(int64(window-16), info.Size()-window)
-		n, _ = f.ReadAt(first, offset)
-		// Keep the two windows distinct so unrelated bytes cannot form a marker.
-		data = append(append(data, 0), bytes.ToLower(first[:n])...)
+	buf := make([]byte, min(info.Size(), int64(window)))
+	var log3, cine, gamut bool
+	scan := func(offset int64) {
+		n, _ := f.ReadAt(buf, offset)
+		data := buf[:n]
+		// Marker names are ASCII. Avoid Unicode conversion of compressed video.
+		for i, ch := range data {
+			if ch >= 'A' && ch <= 'Z' {
+				data[i] = ch + 32
+			}
+		}
+		log3 = log3 || bytes.Contains(data, []byte("s-log3"))
+		cine = cine || bytes.Contains(data, []byte("s-gamut3.cine")) || bytes.Contains(data, []byte("s-gamut3-cine"))
+		gamut = gamut || bytes.Contains(data, []byte("s-gamut3"))
 	}
-	if !bytes.Contains(data, []byte("s-log3")) {
+	scan(0)
+	if info.Size() > window {
+		scan(max(int64(window-16), info.Size()-window))
+	}
+	if !log3 {
 		return ""
 	}
-	if bytes.Contains(data, []byte("s-gamut3.cine")) {
-		return "SL3SG3Ctos709.cube"
+	if cine {
+		return sonyCine
 	}
-	if bytes.Contains(data, []byte("s-gamut3")) {
-		return "SL3SG3tos709.cube"
+	if gamut {
+		return sonyGamut
 	}
 	return ""
 }

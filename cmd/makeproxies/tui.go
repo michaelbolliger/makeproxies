@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math"
 	"os"
 	"runtime"
 	"slices"
@@ -21,6 +20,8 @@ const (
 	recursiveField
 	outputField
 	codecField
+	sizeField
+	xocnField
 	modeField
 	existingField
 	overlayField
@@ -136,6 +137,10 @@ func (u *ui) settings() []setting {
 	if o.mode == "hardware" {
 		overlays = "○ Off · locked"
 	}
+	jobs := strconv.Itoa(o.jobs)
+	if o.jobs == 0 {
+		jobs = "Auto"
+	}
 	logDir := o.logDir
 	if logDir == "" {
 		logDir = "Automatic"
@@ -145,6 +150,8 @@ func (u *ui) settings() []setting {
 		{'2', "Subfolders", toggle(o.root != "")},
 		{'3', "Output", o.output},
 		{'4', "Codec", o.codec},
+		{'s', "Resolution", o.size},
+		{'x', "Sony X-OCN", o.xocn},
 		{'5', "Pipeline", o.mode},
 		{'6', "Existing files", o.overwrite},
 		{'7', "Overlays", overlays},
@@ -152,7 +159,7 @@ func (u *ui) settings() []setting {
 		{'l', "LUT file", cube},
 		{'9', "Date folders", toggle(o.sort)},
 		{'0', "Suffix", suffix},
-		{'j', "Parallel jobs", strconv.Itoa(o.jobs)},
+		{'j', "Parallel jobs", jobs},
 		{'g', "Log folder", logDir},
 		{'v', "Verbose log", toggle(o.verbose)},
 		{'c', "Clear logs", "Default logs only"},
@@ -214,8 +221,8 @@ func (u *ui) handle(ctx context.Context, e *tcell.EventKey) bool {
 	case tcell.KeyLeft, tcell.KeyRight:
 		if u.focus == jobsField {
 			if e.Key() == tcell.KeyLeft {
-				u.opts.jobs = max(1, u.opts.jobs-1)
-			} else if u.opts.jobs < math.MaxInt {
+				u.opts.jobs = max(0, u.opts.jobs-1)
+			} else if u.opts.jobs < maxJobs {
 				u.opts.jobs++
 			}
 			return true
@@ -276,6 +283,10 @@ func (u *ui) activate(ctx context.Context, direction int) {
 		}
 	case codecField:
 		o.codec = cycle(o.codec, direction, "h264", "hevc")
+	case sizeField:
+		o.size = cycle(o.size, direction, "720p", "1080p")
+	case xocnField:
+		o.xocn = cycle(o.xocn, direction, "off", "resolve", "s03")
 	case modeField:
 		o.mode = cycle(o.mode, direction, modes()...)
 	case existingField:
@@ -344,9 +355,9 @@ func (u *ui) editKey(e *tcell.EventKey) {
 	case tcell.KeyEnter:
 		value := string(edit.text)
 		if u.focus == jobsField {
-			n, err := strconv.Atoi(value)
-			if err != nil || n < 1 {
-				u.notice = "Enter a positive whole number."
+			n, err := parseJobs(value)
+			if err != nil {
+				u.notice = err.Error()
 				return
 			}
 			u.opts.jobs = n

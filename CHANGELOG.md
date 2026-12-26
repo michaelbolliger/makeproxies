@@ -7,6 +7,12 @@ this project uses [Semantic Versioning](https://semver.org/).
 
 ## [0.3.0-beta]
 
+- Check every new proxy before publication. Stop on corrupt inputs, invalid LUTs and stalled encodes. Keep existing proxies intact on failure.
+- Default to automatic job limits, overlap metadata reads with conversion, budget CPU threads and cache FFmpeg capabilities. Skip Sony profile scans when no LUT is available.
+- Prefer VideoToolbox deinterlacing on supported Macs. Retry failing audio and video stages independently.
+- Use private staging directories, bound diagnostic memory, move automatic logs to the user cache and prefer tools on PATH. Automatic Sony LUT lookup now uses only the executable's adjacent `lut/` directory.
+- Select 720p or 1080p proxies in the CLI and terminal interface. Accept MOV inputs alongside MP4 and MXF.
+- Add optional FX5 X-OCN processing through Resolve Studio or a matched S03 camera proxy. Preserve source audio, timecode and local recording date when available.
 - Complete the move to Go with parallel conversions, per-clip progress, persistent logs and log cleanup in the CLI and TUI.
 - License Makeproxies under the GNU GPL version 3 or later (`GPL-3.0-or-later`).
 - Rewrite the converter in Go and add a full-screen terminal interface for browsing clips, folders and LUTs, configuring jobs and monitoring or cancelling conversions. Show batch and clip progress, speed, estimated time left and per-clip results. Keep command previews available through CLI dry runs.

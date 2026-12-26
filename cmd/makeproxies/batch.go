@@ -12,24 +12,29 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"runtime"
-	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
 type batch struct {
-	opts                                      options
-	dir, ffmpeg, ffprobe                      string
-	encoders, filters, accelerators, decoders string
-	out, stderr                               batchWriter
-	logger                                    *log.Logger
-	events                                    jobWriter
-	showPercent                               bool
-	outputs                                   sync.Mutex
-	reserved                                  map[string]bool
+	opts                 options
+	dir, ffmpeg, ffprobe string
+	features
+	cpuSlots    chan struct{}
+	lutDir      string
+	lutMu       sync.Mutex
+	luts        map[string]error
+	rootKey     string
+	unavailable sync.Map
+	out, stderr batchWriter
+	logger      *log.Logger
+	events      jobWriter
+	showPercent bool
+	outputs     sync.Mutex
+	reserved    map[string]bool
 }
 
 type conversion struct {
@@ -56,18 +61,17 @@ func convert(ctx context.Context, o options, out, stderr io.Writer) int {
 		return 1
 	}
 	defer file.Close()
-	logger := log.New(file, "", log.LstdFlags|log.Lmicroseconds)
-	logger.Printf("Makeproxies %s started. Jobs: %d. Output: %s. Dry run: %t", version, o.jobs, dir, o.dry)
+	logger := log.New(safeLog{file}, "", log.LstdFlags|log.Lmicroseconds)
+	logger.Printf("Makeproxies %s started. Requested jobs: %d. Output: %s. Dry run: %t", version, o.jobs, dir, o.dry)
 	events, _ := out.(jobWriter)
 	if events != nil {
 		events <- jobEvent{logPath: file.Name()}
 	}
 	var mu sync.Mutex
 	b := batch{
-		opts: o, dir: dir, logger: logger, events: events,
+		opts: o, dir: dir, rootKey: pathKey(dir), luts: make(map[string]error), logger: logger, events: events,
 		out: batchWriter{&mu, out, logger}, stderr: batchWriter{&mu, stderr, logger},
-		showPercent: terminal(out) && o.jobs == 1,
-		reserved:    make(map[string]bool),
+		reserved: make(map[string]bool),
 	}
 	code := b.run(ctx)
 	if ctx.Err() != nil {
@@ -83,56 +87,31 @@ func (b *batch) run(ctx context.Context) int {
 		fmt.Fprintln(b.stderr, err)
 		return 1
 	}
+	files = b.reserveSources(files)
 	if b.events != nil {
 		b.events <- jobEvent{files: files}
 	}
 	if len(files) == 0 {
-		fmt.Fprintln(b.out, "No MXF or MP4 clips found.")
+		fmt.Fprintln(b.out, "No MXF, MP4 or MOV clips found.")
 		return 0
 	}
 	if err := b.setupTools(ctx); err != nil {
 		fmt.Fprintln(b.stderr, err)
 		return 1
 	}
-	for _, file := range files {
-		b.reserved[pathKey(file)] = true
+	if !b.opts.noLUT && b.opts.lutFile == "" {
+		exe, err := os.Executable()
+		if err != nil {
+			fmt.Fprintln(b.stderr, err)
+			return 1
+		}
+		b.lutDir = filepath.Join(filepath.Dir(exe), "lut")
+		if !hasSonyLUT(b.lutDir) {
+			b.logger.Printf("No automatic Sony LUTs in %s. Skipping profile detection.", b.lutDir)
+			b.opts.noLUT = true
+		}
 	}
-	// Plan in discovery order. Each slot covers probing through publication.
-	// Workers write separate result entries, read only after Wait.
-	results := make([]clipStatus, len(files))
-	slots := make(chan struct{}, min(b.opts.jobs, len(files)))
-	var workers sync.WaitGroup
-	for index, file := range files {
-		select {
-		case slots <- struct{}{}:
-		case <-ctx.Done():
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		if b.events != nil {
-			b.events <- jobEvent{index: index, status: reading}
-			fmt.Fprintf(b.out, "[%d/%d] %s\n", index+1, len(files), file)
-		}
-		job, skip, err := b.prepare(ctx, index, file)
-		if err != nil || skip || b.opts.dry {
-			if err == nil && !skip {
-				args := command(b.opts, job.media, job.candidates[0], job.audio, file, job.path)
-				fmt.Fprintln(b.out, displayCommand(b.ffmpeg, args))
-			}
-			results[index] = b.finish(ctx, job, job.path, skip, err)
-			<-slots
-			continue
-		}
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			defer func() { <-slots }()
-			path, skip, err := b.encode(ctx, job)
-			results[index] = b.finish(ctx, job, path, skip, err)
-		}()
-	}
-	workers.Wait()
+	results := b.process(ctx, files)
 	if ctx.Err() != nil {
 		return 130
 	}
@@ -149,33 +128,6 @@ func (b *batch) run(ctx context.Context) int {
 		return 1
 	}
 	return 0
-}
-
-func (b *batch) setupTools(ctx context.Context) error {
-	var err error
-	b.ffmpeg, err = tool("ffmpeg")
-	if err != nil {
-		return err
-	}
-	b.ffprobe, err = tool("ffprobe")
-	if err != nil {
-		return err
-	}
-	capabilities := func(option string) string {
-		data, _ := exec.CommandContext(ctx, b.ffmpeg, "-hide_banner", option).Output()
-		return string(data)
-	}
-	b.encoders, b.filters, b.accelerators = capabilities("-encoders"), capabilities("-filters"), capabilities("-hwaccels")
-	if runtime.GOOS == "darwin" {
-		b.decoders = capabilities("-decoders")
-	}
-	if b.opts.mode == "hardware" {
-		b.opts.noOverlays = true
-	} else if !b.opts.noOverlays && !strings.Contains(b.filters, " drawtext ") {
-		fmt.Fprintln(b.stderr, "FFmpeg has no drawtext filter. Overlays disabled.")
-		b.opts.noOverlays = true
-	}
-	return ctx.Err()
 }
 
 func (b *batch) prepare(ctx context.Context, index int, file string) (conversion, bool, error) {
@@ -206,18 +158,37 @@ func (b *batch) prepare(ctx context.Context, index int, file string) (conversion
 		}
 		job.base = filepath.Join(b.dir, date, name)
 	}
-	if !o.noLUT {
-		c.lut = findLUT(o, file, b.stderr)
+	if c.xocn != "" {
+		if err := b.planRaw(ctx, &c, file); err != nil {
+			return job, false, err
+		}
+	} else if !o.noLUT {
+		c.lut, err = b.findLUT(file)
+		if err != nil {
+			return job, false, err
+		}
+		if c.lut != "" {
+			if err := b.validateLUT(ctx, c.lut); err != nil {
+				return job, false, err
+			}
+		}
 	}
 	if o.verbose {
 		b.logger.Printf("Metadata for %s: %+v", file, c)
 	}
 	job.media = c
-	job.candidates = plans(o, c, runtime.GOOS, b.encoders, b.filters, b.accelerators)
-	job.audio = selectAudio(runtime.GOOS, c.audioCodecs, b.encoders, b.decoders)
+	job.candidates = b.plans(o, c, runtime.GOOS)
+	job.audio = b.selectAudio(runtime.GOOS, c.audioCodecs)
+	return job, false, nil
+}
+
+func (b *batch) reserve(job conversion) (conversion, bool, error) {
 	b.outputs.Lock()
 	defer b.outputs.Unlock()
-	path, skip, err := destination(job.base, b.reserved, o.overwrite)
+	if err := b.checkDir(filepath.Dir(job.base)); err != nil {
+		return job, false, err
+	}
+	path, skip, err := destination(job.base, b.reserved, b.opts.overwrite)
 	if err != nil || skip {
 		return job, skip, err
 	}
@@ -255,6 +226,12 @@ func (b *batch) publish(job conversion, temp string) (string, bool, error) {
 	b.outputs.Lock()
 	defer b.outputs.Unlock()
 	path := job.path
+	if err := b.checkDir(filepath.Dir(path)); err != nil {
+		return "", false, err
+	}
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", false, fmt.Errorf("refusing symlink destination: %s", path)
+	}
 	if pathKey(path) != job.key && b.opts.overwrite == "overwrite" {
 		return "", false, fmt.Errorf("destination changed during encoding: %s", path)
 	}
@@ -277,48 +254,76 @@ func (b *batch) publish(job conversion, temp string) (string, bool, error) {
 	}
 }
 
-func findLUT(o options, file string, stderr io.Writer) string {
-	name := sonyLUT(file)
-	if name == "" {
-		return ""
+func hasSonyLUT(dir string) bool {
+	info, err := os.Lstat(dir)
+	if err != nil || !info.IsDir() {
+		return false
 	}
-	executable, _ := os.Executable()
-	candidates := []string{filepath.Join(filepath.Dir(executable), "lut", name), filepath.Join("lut", name)}
-	if o.lutFile != "" {
-		candidates = []string{o.lutFile}
-	}
-	for _, path := range candidates {
-		abs, err := filepath.Abs(path)
-		if err == nil {
-			if info, err := os.Stat(abs); err == nil && info.Mode().IsRegular() {
-				return abs
-			}
+	for _, name := range []string{sonyCine, sonyGamut} {
+		if _, err := os.Lstat(filepath.Join(dir, name)); !errors.Is(err, os.ErrNotExist) {
+			return true
 		}
 	}
-	fmt.Fprintf(stderr, "%s: Sony profile detected, LUT unavailable (%s)\n", file, name)
-	return ""
+	return false
+}
+
+func (b *batch) findLUT(file string) (string, error) {
+	name := sonyLUT(file)
+	if name == "" {
+		return "", nil
+	}
+	if b.opts.lutFile != "" {
+		return filepath.Abs(b.opts.lutFile)
+	}
+	path := filepath.Join(b.lutDir, name)
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		fmt.Fprintf(b.stderr, "%s: Sony profile detected, LUT unavailable (%s)\n", file, name)
+		return "", nil
+	}
+	return path, nil
 }
 
 func (b *batch) encode(ctx context.Context, job conversion) (string, bool, error) {
 	c, candidates, audio := job.media, job.candidates, job.audio
 	file, o, stderr := job.file, b.opts, b.stderr
-	dir := filepath.Dir(job.path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return "", false, err
-	}
-	temp, err := os.CreateTemp(dir, ".makeproxies-*.mp4")
+	temp, err := b.staging(filepath.Dir(job.path))
 	if err != nil {
 		return "", false, err
 	}
-	defer os.Remove(temp.Name())
-	if err := temp.Close(); err != nil {
-		return "", false, err
+	defer os.Remove(filepath.Dir(temp))
+	defer os.Remove(temp)
+	if c.xocn != "" && o.xocn == "resolve" {
+		work, err := os.MkdirTemp("", "Makeproxies-")
+		if err != nil {
+			return "", false, err
+		}
+		defer os.RemoveAll(work)
+		if b.events != nil {
+			b.events <- jobEvent{index: job.index, rawStage: true}
+		}
+		if err := b.renderRaw(ctx, job, work); err != nil {
+			return "", false, err
+		}
+		c.videoInput = filepath.Join(work, "video.mov")
 	}
 	for i, p := range candidates {
+		key := decodeKey{c.video.Codec, c.video.PixelFormat, c.video.FieldOrder, c.video.Width, c.video.Height}
+		if (p.path == vtScale || p.path == vtDecode) && o.mode != "hardware" {
+			if _, bad := b.unavailable.Load(key); bad {
+				continue
+			}
+		}
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
 		label := p.encoder
+		if c.video.interlaced() {
+			if p.scalesOnMac() {
+				label += " / yadif_videotoolbox"
+			} else {
+				label += " / yadif"
+			}
+		}
 		switch p.path {
 		case vtScale:
 			label += " / videotoolbox_vld / scale_vt"
@@ -328,6 +333,14 @@ func (b *batch) encode(ctx context.Context, job conversion) (string, bool, error
 			label += " / videotoolbox decode"
 		}
 		run := func(stderr io.Writer) error {
+			if softwareEncoder(p.encoder) {
+				select {
+				case b.cpuSlots <- struct{}{}:
+					defer func() { <-b.cpuSlots }()
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			attempt := label
 			audioLabel := ""
 			if len(c.audioCodecs) > 0 {
@@ -338,23 +351,35 @@ func (b *batch) encode(ctx context.Context, job conversion) (string, bool, error
 				b.events <- jobEvent{index: job.index, video: p, audio: audioLabel, duration: c.seconds, filtered: !p.direct(o, c)}
 			}
 			fmt.Fprintf(b.out, "%s · %s\n", file, attempt)
-			args := command(o, c, p, audio, file, temp.Name())
+			args := command(o, c, p, audio, file, temp)
 			if o.verbose {
 				b.logger.Print("FFmpeg command: ", displayCommand(b.ffmpeg, args))
 			}
-			cmd := exec.CommandContext(ctx, b.ffmpeg, args...)
-			return b.runFFmpeg(cmd, job, stderr)
+			return b.runFFmpeg(ctx, args, job, stderr, 2*time.Minute)
 		}
-		if audio.encoder == "aac_at" || slices.ContainsFunc(audio.decoders, func(name string) bool { return name != "" }) {
-			var diagnostics strings.Builder
+		for {
+			diagnostics := prefixBuffer{limit: 64 << 10}
 			err = run(io.MultiWriter(stderr, &diagnostics))
-			if err != nil && ctx.Err() == nil && audioToolboxError.MatchString(diagnostics.String()) {
-				fmt.Fprintln(stderr, file, "AudioToolbox failed. Retrying with FFmpeg audio.")
-				audio = audioPipeline{encoder: "aac"}
-				err = run(stderr)
+			if ctx.Err() != nil {
+				return "", false, ctx.Err()
 			}
-		} else {
-			err = run(stderr)
+			if err == nil {
+				break
+			}
+			if errors.Is(err, errStalled) {
+				return "", false, err
+			}
+			failure := classify(diagnostics.String())
+			if failure == terminalError {
+				return "", false, fmt.Errorf("input, filter or output error: %w", err)
+			}
+			if failure == unsupportedDecode && (p.path == vtScale || p.path == vtDecode) {
+				b.unavailable.Store(key, true)
+			}
+			if !audio.fallback(failure) {
+				break
+			}
+			fmt.Fprintln(stderr, file, "Retrying the failed AudioToolbox stage in software.")
 		}
 		if err != nil {
 			if i+1 < len(candidates) && ctx.Err() == nil {
@@ -366,14 +391,18 @@ func (b *batch) encode(ctx context.Context, job conversion) (string, bool, error
 		if ctx.Err() != nil {
 			return "", false, ctx.Err()
 		}
-		return b.publish(job, temp.Name())
+		return b.verifyAndPublish(ctx, job, temp)
 	}
 	return "", false, errors.New("no encoding pipeline")
 }
 
-var audioToolboxError = regexp.MustCompile(`\[(dec:[a-z0-9_]+_at|enc:aac_at) @|AudioToolbox [^\n]*error`)
+var errStalled = errors.New("FFmpeg stopped making progress")
 
-func (b *batch) runFFmpeg(cmd *exec.Cmd, job conversion, stderr io.Writer) error {
+func (b *batch) runFFmpeg(ctx context.Context, args []string, job conversion, stderr io.Writer, timeout time.Duration) error {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	cmd := exec.CommandContext(ctx, b.ffmpeg, args...)
+	cmd.WaitDelay = 2 * time.Second
 	cmd.Stderr = stderr
 	pipe, err := cmd.StdoutPipe()
 	if err != nil {
@@ -382,12 +411,27 @@ func (b *batch) runFFmpeg(cmd *exec.Cmd, job conversion, stderr io.Writer) error
 	if err := cmd.Start(); err != nil {
 		return err
 	}
+	watchdog := time.AfterFunc(timeout, func() { cancel(errStalled) })
+	defer watchdog.Stop()
+	var frame, us int64
 	scanner := bufio.NewScanner(pipe)
 	last := -1
 	showPercent := b.showPercent
 	out := b.out.stream
 	for scanner.Scan() {
 		line := scanner.Text()
+		key, s, _ := strings.Cut(line, "=")
+		if key == "frame" || key == "out_time_us" {
+			value, _ := strconv.ParseInt(strings.TrimSpace(s), 10, 64)
+			if key == "frame" && value > frame {
+				frame = value
+				watchdog.Reset(timeout)
+			}
+			if key == "out_time_us" && value > us {
+				us = value
+				watchdog.Reset(timeout)
+			}
+		}
 		if speed, ok := strings.CutPrefix(line, "speed="); ok && b.events != nil {
 			b.events <- jobEvent{index: job.index, speed: strings.TrimSpace(speed), progress: max(0, last)}
 		}
@@ -401,5 +445,13 @@ func (b *batch) runFFmpeg(cmd *exec.Cmd, job conversion, stderr io.Writer) error
 	if last >= 0 && showPercent {
 		fmt.Fprintln(out)
 	}
-	return cmd.Wait()
+	if scanner.Err() != nil {
+		cancel(scanner.Err())
+	}
+	err = cmd.Wait()
+	watchdog.Stop()
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	return err
 }

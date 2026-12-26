@@ -13,13 +13,36 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 )
 
 const version = "0.3.0-beta"
 const defaultCodec = "hevc"
+const defaultSize = "720p"
+const maxJobs = 16
+
+func parseJobs(s string) (int, error) {
+	if s == "auto" {
+		return 0, nil
+	}
+	n, err := strconv.Atoi(s)
+	if err != nil || n < 1 || n > maxJobs {
+		return 0, fmt.Errorf("jobs must be auto or 1–%d", maxJobs)
+	}
+	return n, nil
+}
+
+func (o options) dimensions() (int, int) {
+	if o.size == "1080p" {
+		return 1920, 1080
+	}
+	return 1280, 720
+}
 
 type options struct {
+	threads                                                      int
+	size, xocn                                                   string
 	jobs                                                         int
 	logDir                                                       string
 	verbose, clearLogs                                           bool
@@ -37,8 +60,13 @@ func run(ctx context.Context, args []string, input io.Reader, out, stderr io.Wri
 	o := options{}
 	flags := flag.NewFlagSet("makeproxies", flag.ContinueOnError)
 	flags.SetOutput(stderr)
-	flags.IntVar(&o.jobs, "jobs", 1, "Maximum parallel conversions")
-	flags.IntVar(&o.jobs, "j", 1, "Alias for --jobs")
+	setJobs := func(value string) error {
+		n, err := parseJobs(value)
+		o.jobs = n
+		return err
+	}
+	flags.Func("jobs", "Maximum parallel conversions (auto or 1–16, default auto)", setJobs)
+	flags.Func("j", "Alias for --jobs", setJobs)
 	flags.StringVar(&o.logDir, "log-dir", "", "Append to makeproxies.log in this directory")
 	flags.BoolVar(&o.verbose, "verbose", false, "Log probe metadata and FFmpeg commands")
 	flags.BoolVar(&o.clearLogs, "clear-all-logs", false, "Clear default Makeproxies logs and exit")
@@ -46,6 +74,8 @@ func run(ctx context.Context, args []string, input io.Reader, out, stderr io.Wri
 	flags.StringVar(&o.root, "root-input", "", "Search directory recursively")
 	flags.StringVar(&o.output, "output", "output", "Output directory")
 	flags.StringVar(&o.codec, "codec", defaultCodec, "hevc or h264")
+	flags.StringVar(&o.size, "resolution", defaultSize, "Proxy resolution (720p or 1080p)")
+	flags.StringVar(&o.xocn, "x-ocn", "off", "Sony X-OCN video source (off, resolve or s03)")
 	flags.StringVar(&o.mode, "mode", "auto", "auto, hardware (strict VideoToolbox), or cpu")
 	flags.StringVar(&o.overwrite, "overwrite", "skip", "skip, rename, or overwrite")
 	flags.StringVar(&o.suffix, "suffix", "", "Append a suffix to proxy filenames")
@@ -70,12 +100,16 @@ func run(ctx context.Context, args []string, input io.Reader, out, stderr io.Wri
 		fmt.Fprintln(out, version)
 		return 0
 	}
-	if flags.NArg() != 0 {
-		fmt.Fprintln(stderr, "Use --input or --root-input to specify footage.")
+	if o.size != "720p" && o.size != "1080p" {
+		fmt.Fprintln(stderr, "--resolution must be 720p or 1080p")
 		return 2
 	}
-	if o.jobs < 1 {
-		fmt.Fprintln(stderr, "--jobs must be positive")
+	if o.xocn != "off" && o.xocn != "resolve" && o.xocn != "s03" {
+		fmt.Fprintln(stderr, "--x-ocn must be off, resolve or s03")
+		return 2
+	}
+	if flags.NArg() != 0 {
+		fmt.Fprintln(stderr, "Use --input or --root-input to specify footage.")
 		return 2
 	}
 	if o.clearLogs {
@@ -111,8 +145,8 @@ func terminal(value any) bool {
 
 func validate(o options) error {
 	switch {
-	case o.jobs < 1:
-		return errors.New("--jobs must be positive")
+	case o.jobs < 0 || o.jobs > maxJobs:
+		return errors.New("invalid job limit")
 	case o.input != "" && o.root != "":
 		return errors.New("choose either --input or --root-input")
 	case o.output == "":
@@ -131,7 +165,7 @@ func validate(o options) error {
 
 func supported(path string) bool {
 	ext := strings.ToLower(filepath.Ext(path))
-	return ext == ".mxf" || ext == ".mp4"
+	return ext == ".mxf" || ext == ".mp4" || ext == ".mov"
 }
 
 func discover(ctx context.Context, o options, output string) ([]string, error) {
@@ -175,7 +209,7 @@ func discover(ctx context.Context, o options, output string) ([]string, error) {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if entry.IsDir() && path != source && (o.root == "" || pathKey(path) == pathKey(output)) {
+		if entry.IsDir() && path != source && (strings.HasPrefix(entry.Name(), ".makeproxies-") || o.root == "" || pathKey(path) == pathKey(output)) {
 			return filepath.SkipDir
 		}
 		if entry.Type().IsRegular() && supported(path) {

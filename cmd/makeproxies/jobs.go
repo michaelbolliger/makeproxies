@@ -24,6 +24,7 @@ const (
 )
 
 type jobEvent struct {
+	rawStage     bool
 	logPath      string
 	text         string
 	files        []string
@@ -48,11 +49,12 @@ func (w jobWriter) Write(data []byte) (int, error) {
 }
 
 type clipProgress struct {
-	percent      int
-	video        pipeline
-	filtered     bool
-	audio, speed string
-	duration     float64
+	resolving, resolved bool
+	percent             int
+	video               pipeline
+	filtered            bool
+	audio, speed        string
+	duration            float64
 }
 
 type jobView struct {
@@ -96,13 +98,37 @@ func (u *ui) stop() {
 	}
 }
 
+const (
+	maxLines     = 1024
+	maxLineBytes = 2048
+)
+
+func (j *jobView) appendText(text string) {
+	lines := strings.Split(j.partial+text, "\n")
+	for i, s := range lines {
+		if len(s) > maxLineBytes {
+			lines[i] = s[:maxLineBytes] + "…"
+		}
+	}
+	j.partial = strings.Clone(lines[len(lines)-1])
+	for _, line := range lines[:len(lines)-1] {
+		if len(j.lines) >= maxLines {
+			j.lines = append([]string(nil), j.lines[maxLines/4:]...)
+			j.wrapped = nil
+			j.rendered = 0
+			j.offset = 0
+		}
+		j.lines = append(j.lines, strings.Clone(line))
+	}
+}
+
 func (u *ui) updateJob(msg jobEvent) {
 	j := u.job
 	switch {
 	case msg.done:
 		j.cancel()
 		if j.partial != "" {
-			j.lines = append(j.lines, j.partial)
+			j.appendText("\n")
 		}
 		j.events = nil
 		u.exitCode = msg.code
@@ -116,7 +142,7 @@ func (u *ui) updateJob(msg jobEvent) {
 		case msg.code != 0:
 			j.title = "Finished with errors"
 		case len(j.files) == 0:
-			j.title = "No MXF or MP4 clips found"
+			j.title = "No MXF, MP4 or MOV clips found"
 		default:
 			j.title = "Batch complete"
 		}
@@ -147,13 +173,16 @@ func (u *ui) updateJob(msg jobEvent) {
 			j.failed++
 			j.failure = msg.text
 		}
+	case msg.rawStage:
+		j.title = "Resolve · X-OCN → ProRes"
+		j.active[msg.index] = &clipProgress{resolving: true, percent: msg.progress}
 	case msg.video.encoder != "":
 		j.title = "Transcoding"
-		j.active[msg.index] = &clipProgress{video: msg.video, audio: msg.audio, duration: msg.duration, filtered: msg.filtered}
+		prev := j.active[msg.index]
+		resolved := prev != nil && (prev.resolving || prev.resolved)
+		j.active[msg.index] = &clipProgress{resolved: resolved, video: msg.video, audio: msg.audio, duration: msg.duration, filtered: msg.filtered}
 	case msg.text != "":
-		parts := strings.Split(j.partial+msg.text, "\n")
-		j.partial = parts[len(parts)-1]
-		j.lines = append(j.lines, parts[:len(parts)-1]...)
+		j.appendText(msg.text)
 	default:
 		if active := j.active[msg.index]; active != nil {
 			active.percent, active.speed = msg.progress, msg.speed
@@ -235,6 +264,10 @@ func (j *clipProgress) rate() string {
 }
 
 func (u *ui) drawStages(j *clipProgress, y, width int) {
+	if j.resolving {
+		u.text(2, y, "Resolve · X-OCN → ProRes", accent)
+		return
+	}
 	if j.video.encoder == "" {
 		return
 	}
@@ -306,7 +339,14 @@ func (u *ui) drawJob(width int) {
 	progress := done * 100
 	active := make([]int, 0, len(j.active))
 	for index, clip := range j.active {
-		progress += clip.percent
+		switch {
+		case clip.resolving:
+			progress += clip.percent / 2
+		case clip.resolved:
+			progress += 50 + clip.percent/2
+		default:
+			progress += clip.percent
+		}
 		active = append(active, index)
 	}
 	slices.Sort(active)

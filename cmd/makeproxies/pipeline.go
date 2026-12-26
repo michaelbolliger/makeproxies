@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strconv"
 	"strings"
 )
@@ -32,24 +31,32 @@ func (p pipeline) direct(o options, c clip) bool {
 		o.noOverlays && c.lut == "" && fillsFrame(c.video)
 }
 
-func plans(o options, c clip, platform, encoders, filters, accelerators string) []pipeline {
+func (v stream) interlaced() bool {
+	switch v.FieldOrder {
+	case "tt", "bb", "tb", "bt":
+		return true
+	}
+	return false
+}
+
+func (f features) plans(o options, c clip, platform string) []pipeline {
 	cpu := map[string]string{"h264": "libx264", "hevc": "libx265"}[o.codec]
 	if o.mode == "cpu" {
 		return []pipeline{{encoder: cpu}}
 	}
-	has := func(list, name string) bool {
-		return slices.Contains(strings.Fields(list), name)
-	}
 	var candidates []pipeline
 	if platform == "darwin" {
 		vt := o.codec + "_videotoolbox"
-		decode := has(accelerators, "videotoolbox")
-		scale := decode && has(filters, "scale_vt")
-		if rotation(c.video) != 0 && (transpose(c.video) == "" || !has(filters, "transpose_vt")) {
+		decode := f.accelerators["videotoolbox"]
+		scale := decode && f.filters["scale_vt"]
+		if c.video.interlaced() && !f.filters["yadif_videotoolbox"] {
+			scale = false
+		}
+		if rotation(c.video) != 0 && (transpose(c.video) == "" || !f.filters["transpose_vt"]) {
 			scale = false
 		}
 		for _, encoder := range []string{vt, cpu} {
-			if encoder == vt && !has(encoders, vt) {
+			if encoder == vt && !f.encoders[vt] {
 				continue
 			}
 			full := pipeline{encoder, vtScale}
@@ -62,7 +69,7 @@ func plans(o options, c clip, platform, encoders, filters, accelerators string) 
 			if scale && (full.direct(o, c) || downloadFormat(c.video) != "") {
 				candidates = append(candidates, full)
 			}
-			if scale && has(filters, "hwupload") {
+			if scale && f.filters["hwupload"] {
 				candidates = append(candidates, pipeline{encoder, vtUpload})
 			}
 			if decode {
@@ -78,7 +85,7 @@ func plans(o options, c clip, platform, encoders, filters, accelerators string) 
 	families := map[string][]string{"windows": {"nvenc", "qsv", "amf"}, "linux": {"nvenc", "qsv"}}
 	for _, family := range families[platform] {
 		encoder := o.codec + "_" + family
-		if has(encoders, encoder) {
+		if f.encoders[encoder] {
 			candidates = append(candidates, pipeline{encoder: encoder})
 		}
 	}
@@ -137,19 +144,19 @@ type audioPipeline struct {
 	decoders []string
 }
 
-func selectAudio(platform string, codecs []string, encoders, decoders string) audioPipeline {
+func (f features) selectAudio(platform string, codecs []string) audioPipeline {
 	audio := audioPipeline{encoder: "aac"}
 	if platform != "darwin" || len(codecs) == 0 {
 		return audio
 	}
-	if slices.Contains(strings.Fields(encoders), "aac_at") {
+	if f.encoders["aac_at"] {
 		audio.encoder = "aac_at"
 	}
-	available := strings.Fields(decoders)
+
 	audio.decoders = make([]string, len(codecs))
 	for i, codec := range codecs {
 		decoder := codec + "_at"
-		if slices.Contains(available, decoder) {
+		if f.decoders[decoder] {
 			audio.decoders[i] = decoder
 		}
 	}
@@ -175,7 +182,10 @@ func command(o options, c clip, p pipeline, audio audioPipeline, source, destina
 	if o.dry && o.overwrite != "overwrite" {
 		overwrite = "-n"
 	}
-	args := []string{overwrite, "-hide_banner", "-loglevel", "error", "-nostdin"}
+	args := []string{overwrite, "-hide_banner", "-loglevel", "error", "-nostdin", "-xerror"}
+	if o.threads > 0 {
+		args = append(args, "-filter_complex_threads", strconv.Itoa(o.threads), "-threads:v", strconv.Itoa(o.threads))
+	}
 	switch p.path {
 	case vtScale:
 		args = append(args, "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld")
@@ -188,23 +198,42 @@ func command(o options, c clip, p pipeline, audio audioPipeline, source, destina
 	if p.scalesOnMac() && transpose(c.video) != "" {
 		args = append(args, "-display_rotation:V:0", "0")
 	}
+	audioInput := 0
+	if c.videoInput != "" {
+		args = append(args, localInput(c.videoInput)...)
+		args = append(args, "-i", c.videoInput)
+		audioInput = 1
+	}
 	for i, decoder := range audio.decoders {
 		if decoder != "" {
 			args = append(args, fmt.Sprintf("-c:a:%d", i), decoder)
 		}
 	}
-	args = append(args, localInput(source)...)
-	args = append(args, "-i", source)
-	const fit = "w='max(2,trunc(min(1280,720*dar)/2)*2)':h='max(2,trunc(min(720,1280/dar)/2)*2)'"
+	if audioInput == 0 || len(c.audioCodecs) > 0 {
+		args = append(args, localInput(source)...)
+		args = append(args, "-i", source)
+	}
+	w, h := o.dimensions()
+	bitrate := "4M"
+	if h == 1080 {
+		bitrate = "8M"
+	}
+	fit := fmt.Sprintf("w='max(2,trunc(min(%d,%d*dar)/2)*2)':h='max(2,trunc(min(%d,%d/dar)/2)*2)'", w, h, h, w)
 	video := "scale=" + fit
+	if c.video.interlaced() {
+		video = "yadif=mode=send_frame," + video
+	}
 	if p.scalesOnMac() {
 		size := fit
 		if fillsFrame(c.video) {
-			size = "w=1280:h=720"
+			size = fmt.Sprintf("w=%d:h=%d", w, h)
 		}
 		video = "scale_vt=" + size
 		if direction := transpose(c.video); direction != "" {
 			video = "transpose_vt=dir=" + direction + "," + video
+		}
+		if c.video.interlaced() {
+			video = "yadif_videotoolbox=mode=send_frame," + video
 		}
 		format := downloadFormat(c.video)
 		if p.path == vtUpload {
@@ -216,7 +245,7 @@ func command(o options, c clip, p pipeline, audio audioPipeline, source, destina
 		}
 	}
 	if !p.direct(o, c) {
-		video += ",setsar=1,pad=1280:720:(ow-iw)/2:(oh-ih)/2"
+		video += fmt.Sprintf(",setsar=1,pad=%d:%d:(ow-iw)/2:(oh-ih)/2", w, h)
 		if c.lut != "" {
 			video += ",lut3d=file=" + filterValue(filepath.ToSlash(c.lut)) + ":interp=tetrahedral"
 		}
@@ -239,7 +268,7 @@ func command(o options, c clip, p pipeline, audio audioPipeline, source, destina
 	if len(c.audioCodecs) > 0 {
 		graph += ";"
 		for i := range c.audioCodecs {
-			graph += fmt.Sprintf("[0:a:%d]", i)
+			graph += fmt.Sprintf("[%d:a:%d]", audioInput, i)
 		}
 		graph += fmt.Sprintf("amix=inputs=%d:dropout_transition=0,aformat=channel_layouts=mono[a]", len(c.audioCodecs))
 	}
@@ -250,7 +279,7 @@ func command(o options, c clip, p pipeline, audio audioPipeline, source, destina
 	args = append(args, "-c:v", p.encoder)
 	switch {
 	case strings.HasSuffix(p.encoder, "_videotoolbox"):
-		args = append(args, "-allow_sw", "0", "-b:v", "4M")
+		args = append(args, "-allow_sw", "0", "-b:v", bitrate)
 		if o.codec == "hevc" {
 			args = append(args, "-profile:v", "main")
 		}
@@ -259,11 +288,18 @@ func command(o options, c clip, p pipeline, audio audioPipeline, source, destina
 	case strings.HasSuffix(p.encoder, "_qsv"):
 		args = append(args, "-global_quality", "28")
 	case strings.HasSuffix(p.encoder, "_amf"):
-		args = append(args, "-b:v", "4M")
+		args = append(args, "-b:v", bitrate)
 	default:
+		if o.threads > 0 {
+			args = append(args, "-threads:v", strconv.Itoa(o.threads))
+		}
 		args = append(args, "-preset", "fast", "-crf", "23")
 		if p.encoder == "libx265" {
-			args = append(args, "-x265-params", "log-level=error")
+			params := "log-level=error"
+			if o.threads > 0 {
+				params += fmt.Sprintf(":pools=%d:frame-threads=%d", o.threads, min(3, o.threads))
+			}
+			args = append(args, "-x265-params", params)
 		}
 	}
 	if p.direct(o, c) {
@@ -274,6 +310,7 @@ func command(o options, c clip, p pipeline, audio audioPipeline, source, destina
 	if o.codec == "hevc" {
 		args = append(args, "-tag:v", "hvc1")
 	}
+	args = append(args, "-fps_mode", "passthrough")
 	args = append(args, "-progress", "pipe:1", "-nostats", "-map_metadata", "-1")
 	if c.timecode != "" {
 		args = append(args, "-timecode", c.timecode, "-metadata", "timecode="+c.timecode)

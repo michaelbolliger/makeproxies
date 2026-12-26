@@ -91,7 +91,7 @@ func (u *ui) draw() {
 		u.screen.ShowCursor(4+runewidth.StringWidth(left), 4)
 		hint := "Leave empty to clear the suffix."
 		if u.focus == jobsField {
-			hint = "Enter a positive whole number."
+			hint = "Enter auto or 1–16."
 		}
 		if u.picker != nil {
 			hint = tail(u.picker.dir, width-4)
@@ -139,7 +139,7 @@ func tail(value string, width int) string {
 func (u *ui) drawSettings(width, height int) {
 	u.header("")
 	rows := u.settings()
-	grouped := height >= 24
+	grouped := height >= 26
 	first := max(0, min(len(rows)-u.pageSize(), int(u.focus)-u.pageSize()/2))
 	y := 3
 	if grouped {
@@ -154,25 +154,26 @@ func (u *ui) drawSettings(width, height int) {
 				u.text(2, y, "FILES", muted)
 				y++
 			case codecField:
-				if height >= 28 {
+				if height >= 30 {
 					y++
 				}
-				u.text(2, y, "VIDEO   ·   1280 × 720", muted)
+				w, h := u.opts.dimensions()
+				u.text(2, y, fmt.Sprintf("VIDEO   ·   %d × %d", w, h), muted)
 				y++
 			case overlayField:
-				if height >= 28 {
+				if height >= 30 {
 					y++
 				}
 				u.text(2, y, "OPTIONS", muted)
 				y++
 			case jobsField:
-				if height >= 28 {
+				if height >= 30 {
 					y++
 				}
 				u.text(2, y, "BATCH", muted)
 				y++
 			case runField:
-				if height >= 28 {
+				if height >= 30 {
 					y++
 				}
 			}
@@ -197,6 +198,10 @@ func (u *ui) drawSettings(width, height int) {
 		switch f {
 		case codecField:
 			choices = []string{"hevc", "h264"}
+		case sizeField:
+			choices = []string{"720p", "1080p"}
+		case xocnField:
+			choices = []string{"off", "resolve", "s03"}
 		case modeField:
 			choices = modes()
 		case existingField:
@@ -234,8 +239,12 @@ func (u *ui) drawSettings(width, height int) {
 	}
 	hint := ""
 	switch u.focus {
+	case sizeField:
+		hint = "Use a separate output or suffix to keep both sizes"
+	case xocnField:
+		hint = "Resolve Studio for RAW · S03 for camera proxy"
 	case jobsField:
-		hint = "← / → Adjust   Enter Set count"
+		hint = "← / → Adjust   Enter auto or 1–16"
 	case modeField:
 		if u.opts.mode == "hardware" {
 			hint = "VideoToolbox only · Clean frames"
@@ -254,6 +263,10 @@ func (u *ui) drawSettings(width, height int) {
 
 func choiceLabel(value string) string {
 	switch value {
+	case "resolve":
+		return "Resolve"
+	case "s03":
+		return "S03"
 	case "hardware":
 		return "VideoToolbox"
 	case "h264":
