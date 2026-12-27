@@ -2,8 +2,10 @@ package main
 
 import (
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -138,7 +140,65 @@ func (u *ui) browseKey(e *tcell.EventKey) {
 	}
 }
 
-func (u *ui) enterPath(value string) bool {
+func (u *ui) dropTarget() bool {
+	return u.focus == sourceField || u.focus == outputField
+}
+
+func looksLikePath(text string) bool {
+	return filepath.IsAbs(text) || strings.HasPrefix(text, "'/") ||
+		strings.HasPrefix(text, "\"/") || strings.HasPrefix(text, "file://")
+}
+
+func (u *ui) startDrop() {
+	u.startEdit(u.settings()[u.focus].label+" path", "")
+	u.edit.drop = true
+}
+
+var pathEscape = regexp.MustCompile(`\\([[:punct:] ])`)
+
+// Terminals can quote a Finder path, escape shell punctuation, or send a file URL.
+// Decode only the path itself, without running a shell or expanding variables.
+func terminalPath(value string) (string, error) {
+	path := strings.TrimSpace(value)
+	// Prefer a literal filename when a backslash or trailing space is part of it.
+	if filepath.IsAbs(value) && (value != path || filepath.Separator == '/' && strings.Contains(value, "\\")) {
+		if _, err := os.Stat(value); err == nil {
+			return value, nil
+		}
+	}
+	if len(path) >= 2 && (path[0] == '\'' || path[0] == '"') && path[len(path)-1] == path[0] {
+		if path[0] == '\'' {
+			return strings.ReplaceAll(path[1:len(path)-1], "'\\''", "'"), nil
+		}
+		path = path[1 : len(path)-1]
+	}
+	if strings.HasPrefix(path, "file://") {
+		uri, err := url.Parse(path)
+		if err != nil || (uri.Host != "" && uri.Host != "localhost") || uri.User != nil ||
+			uri.RawQuery != "" || uri.Fragment != "" || !filepath.IsAbs(uri.Path) {
+			return "", errors.New("Drop a local file or folder.")
+		}
+		return filepath.FromSlash(uri.Path), nil
+	}
+	if filepath.Separator == '/' {
+		path = pathEscape.ReplaceAllString(path, "$1")
+	}
+	return path, nil
+}
+
+func (u *ui) enterPath(value string, drop bool) bool {
+	if u.dropTarget() && (drop || looksLikePath(value)) {
+		var err error
+		value, err = terminalPath(value)
+		if err != nil {
+			u.notice = err.Error()
+			return false
+		}
+	}
+	if drop && !filepath.IsAbs(value) {
+		u.notice = "Drop one absolute path or press Esc to cancel."
+		return false
+	}
 	if value == "" {
 		u.notice = "Enter a path or press Esc to cancel."
 		return false
@@ -158,16 +218,24 @@ func (u *ui) enterPath(value string) bool {
 	path = filepath.Clean(path)
 	info, err := os.Stat(path)
 	switch {
+	case drop && errors.Is(err, os.ErrNotExist):
+		u.notice = "Path not found. Drop one existing item at a time."
+		return false
 	case errors.Is(err, os.ErrNotExist) && (u.focus == outputField || u.focus == logField):
 		u.choose(path, true)
 	case err != nil:
 		u.notice = err.Error()
 		return false
+	case info.IsDir() && drop:
+		u.choose(path, true)
 	case info.IsDir():
 		u.listFolder(path)
 		return u.notice == ""
 	case info.Mode().IsRegular() && u.allowedFile(path):
 		u.choose(path, false)
+	case u.focus == outputField:
+		u.notice = "Choose a folder for output."
+		return false
 	default:
 		u.notice = "Select a supported file or folder."
 		return false

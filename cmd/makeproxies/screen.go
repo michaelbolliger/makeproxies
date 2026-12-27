@@ -96,6 +96,12 @@ func (u *ui) draw() {
 		if u.picker != nil {
 			hint = tail(u.picker.dir, width-4)
 		}
+		if edit.drop {
+			hint = "Select one MP4, MXF, MOV or folder."
+			if u.focus == outputField {
+				hint = "Select one existing output folder."
+			}
+		}
 		u.footer(hint, "Enter Save   Ctrl+U Clear   Esc Back")
 	case u.picker != nil:
 		b := u.picker
@@ -117,7 +123,9 @@ func (u *ui) draw() {
 		}
 		keys := "Enter Select   ← Parent   g Path   ~ Home   Esc Back"
 		if u.focus == outputField {
-			keys = "Enter Select   ← Parent   n New folder   g Path   ~ Home   Esc Back"
+			keys = "Enter Select   Drop folder   ← Parent   n New   g Path   ~ Home   Esc Back"
+		} else if u.focus == sourceField {
+			keys = "Enter Select   Drop clip or folder   ← Parent   g Path   ~ Home   Esc Back"
 		}
 		if u.focus == logField {
 			keys = "Enter Select  ← Parent  n New  g Path  a Automatic  Esc Back"
@@ -239,6 +247,10 @@ func (u *ui) drawSettings(width, height int) {
 	}
 	hint := ""
 	switch u.focus {
+	case sourceField:
+		hint = "Drop a clip or folder, then Enter"
+	case outputField:
+		hint = "Drop an output folder, then Enter"
 	case sizeField:
 		hint = "Use a separate output or suffix to keep both sizes"
 	case xocnField:

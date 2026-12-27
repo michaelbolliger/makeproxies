@@ -51,6 +51,7 @@ type ui struct {
 	job          *jobView
 	exitCode     int
 	confirmClear bool
+	discardDrop  bool
 }
 
 func menu(ctx context.Context, o options, stderr io.Writer) int {
@@ -73,9 +74,9 @@ func (u *ui) loop(ctx context.Context) int {
 	quit := make(chan struct{})
 	defer close(quit)
 	go u.screen.ChannelEvents(events, quit)
-	pasting := false
+	var paste []rune
+	u.draw()
 	for {
-		u.draw()
 		var updates <-chan jobEvent
 		if u.job != nil {
 			updates = u.job.events
@@ -91,9 +92,20 @@ func (u *ui) loop(ctx context.Context) int {
 			case *tcell.EventResize:
 				u.screen.Sync()
 			case *tcell.EventPaste:
-				pasting = e.Start()
+				if e.Start() {
+					paste = []rune{}
+					continue
+				}
+				u.paste(paste)
+				paste = nil
 			case *tcell.EventKey:
-				if pasting && (u.edit == nil || e.Key() != tcell.KeyRune) {
+				if paste != nil {
+					switch e.Key() {
+					case tcell.KeyRune:
+						paste = append(paste, e.Rune())
+					case tcell.KeyEnter, tcell.KeyCtrlJ:
+						paste = append(paste, '\n')
+					}
 					continue
 				}
 				if !u.handle(ctx, e) {
@@ -104,7 +116,31 @@ func (u *ui) loop(ctx context.Context) int {
 				return 1
 			}
 		}
+		u.draw()
 	}
+}
+
+func (u *ui) paste(text []rune) {
+	if u.job != nil || u.confirmClear || u.discardDrop {
+		return
+	}
+	trimmed := strings.TrimSpace(string(text))
+	if u.edit == nil {
+		if !looksLikePath(trimmed) {
+			return
+		}
+		if !u.dropTarget() {
+			u.notice = "Highlight Source or Output first."
+			return
+		}
+		u.startDrop()
+	}
+	u.notice = ""
+	if u.dropTarget() && strings.Contains(trimmed, "\n") {
+		u.notice = "Drop one path at a time."
+		return
+	}
+	u.edit.insert(slices.DeleteFunc(text, func(r rune) bool { return r == '\n' })...)
 }
 
 func (u *ui) source() string {
@@ -175,13 +211,32 @@ func modes() []string {
 }
 
 func (u *ui) handle(ctx context.Context, e *tcell.EventKey) bool {
+	if u.discardDrop && e.Key() == tcell.KeyRune {
+		return true
+	}
 	u.notice = ""
+	if u.discardDrop {
+		u.discardDrop = false
+		if e.Key() == tcell.KeyEnter || e.Key() == tcell.KeyEsc {
+			return true
+		}
+	}
 	if u.job != nil {
 		return u.jobKey(e)
 	}
 	if e.Key() == tcell.KeyCtrlC {
 		u.exitCode = 130
 		return false
+	}
+	// Some terminals send Finder drops as ordinary keys without paste markers.
+	// Catch absolute paths, quotes and file:// before they trigger shortcuts.
+	if u.edit == nil && e.Key() == tcell.KeyRune && strings.ContainsRune("/'\"f", e.Rune()) {
+		if !u.dropTarget() || u.confirmClear {
+			u.discardDrop = true
+			u.notice = "Esc to dismiss. Drop on Source or Output."
+			return true
+		}
+		u.startDrop()
 	}
 	if u.confirmClear {
 		u.confirmClear = false
@@ -318,11 +373,17 @@ type editor struct {
 	title  string
 	text   []rune
 	cursor int
+	drop   bool
 }
 
 func (u *ui) startEdit(title, value string) {
 	text := []rune(value)
-	u.edit = &editor{title, text, len(text)}
+	u.edit = &editor{title: title, text: text, cursor: len(text)}
+}
+
+func (edit *editor) insert(text ...rune) {
+	edit.text = slices.Insert(edit.text, edit.cursor, text...)
+	edit.cursor += len(text)
 }
 
 func (u *ui) editKey(e *tcell.EventKey) {
@@ -350,8 +411,7 @@ func (u *ui) editKey(e *tcell.EventKey) {
 			edit.cursor--
 		}
 	case tcell.KeyRune:
-		edit.text = slices.Insert(edit.text, edit.cursor, e.Rune())
-		edit.cursor++
+		edit.insert(e.Rune())
 	case tcell.KeyEnter:
 		value := string(edit.text)
 		if u.focus == jobsField {
@@ -367,7 +427,7 @@ func (u *ui) editKey(e *tcell.EventKey) {
 				return
 			}
 			u.opts.suffix = value
-		} else if !u.enterPath(value) {
+		} else if !u.enterPath(value, edit.drop) {
 			return
 		}
 		u.edit = nil

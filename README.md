@@ -20,6 +20,8 @@ In PowerShell, use `./makeproxies.exe`. Launching the app in a terminal without 
 
 Move with ↑ and ↓ or Tab. Press Enter to open a browser or change a setting. Each row also has a shortcut.
 
+**Drag and drop from Finder on macOS.** Highlight **Source** or **Output**, or press **1** or **3** to open its browser. Drag one item into the terminal window, then press **Enter** to use the path or **Esc** to cancel. The active row or browser determines which path changes. Source accepts a folder or a single MP4, MXF or MOV clip. Output accepts an existing folder.
+
 1. Press **1** to browse for an MP4, MXF, MOV or source folder. Enter opens folders. Select **Use this folder** to process the current directory. Press **2** to include subfolders.
 2. Press **3** to choose the output directory. Press **n** and enter a name for a new folder. Makeproxies creates it when it starts encoding.
 3. Press **s** to switch between 720p and 1080p. Press **x** to choose how to read Sony X-OCN. Use **4–9** to configure the codec, video pipeline, existing files, overlays, Sony LUT processing and date folders. Press **l** (lowercase L) to choose a custom `.cube` or restore automatic lookup. Press **0** to edit the filename suffix.

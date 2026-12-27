@@ -125,6 +125,146 @@ func TestTerminalEventLoop(t *testing.T) {
 	}
 }
 
+func TestFinderDrop(t *testing.T) {
+	dir := t.TempDir()
+	card := filepath.Join(dir, "Édit (r & q)")
+	if err := os.Mkdir(card, 0755); err != nil {
+		t.Fatal(err)
+	}
+	clip := filepath.Join(card, "Director's cut.MOV")
+	if err := os.WriteFile(clip, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	u := testUI(t, dir)
+	typeText(u, "2")
+	press(u, tcell.KeyUp)
+	drop := "\"" + card + "\" "
+	if filepath.Separator == '/' {
+		drop = dir + "/Édit\\ \\(r\\ \\&\\ q\\) "
+	}
+	typeText(u, drop)
+	if u.edit == nil || u.job != nil || u.opts.root != dir {
+		t.Fatal("drop did not wait for confirmation")
+	}
+	press(u, tcell.KeyEnter)
+	if u.opts.root != card || u.opts.input != "" || u.edit != nil {
+		t.Fatalf("folder drop lost recursion: %+v (%s)", u.opts, u.notice)
+	}
+	typeText(u, "1\""+clip+"\"")
+	press(u, tcell.KeyEsc)
+	if u.picker == nil || u.edit != nil || u.opts.root != card {
+		t.Fatal("cancel should return to the source browser without selecting a clip")
+	}
+	typeText(u, "\""+clip+"\"")
+	press(u, tcell.KeyEnter)
+	if u.opts.input != clip || u.opts.root != "" || u.picker != nil {
+		t.Fatalf("clip drop did not disable recursion: %+v", u.opts)
+	}
+	typeText(u, "3'"+card+"' ")
+	press(u, tcell.KeyEnter)
+	if u.opts.output != card || u.picker != nil || u.opts.input != clip {
+		t.Fatalf("output drop: %+v", u.opts)
+	}
+}
+
+func TestTerminalPath(t *testing.T) {
+	if filepath.Separator != '/' {
+		t.Skip("Finder uses POSIX paths")
+	}
+	for _, input := range []string{
+		"/Volumes/Card A/Director's (1).MOV",
+		"/Volumes/Card\\ A/Director\\'s\\ \\(1\\).MOV ",
+		"'/Volumes/Card A/Director'\\''s (1).MOV' ",
+		"\"/Volumes/Card A/Director's (1).MOV\"",
+		"file:///Volumes/Card%20A/Director%27s%20%281%29.MOV",
+	} {
+		if got, err := terminalPath(input); err != nil || got != "/Volumes/Card A/Director's (1).MOV" {
+			t.Errorf("%q decoded to %q, %v", input, got, err)
+		}
+	}
+	if _, err := terminalPath("file://remote/Volumes/Card"); err == nil {
+		t.Fatal("remote URL treated as a local path")
+	}
+}
+
+func TestDropOutsidePathFields(t *testing.T) {
+	u := testUI(t, t.TempDir())
+	press(u, tcell.KeyEnd)
+	before := u.opts
+	u.paste([]rune("/Volumes/qr123"))
+	typeText(u, "/Volumes/qr123")
+	press(u, tcell.KeyEnter)
+	if u.job != nil || u.opts != before || u.edit != nil || u.picker != nil {
+		t.Fatal("misplaced path triggered shortcuts")
+	}
+	typeText(u, "3")
+	if u.picker == nil || u.focus != outputField {
+		t.Fatal("shortcuts did not resume")
+	}
+}
+
+func TestTerminalPaste(t *testing.T) {
+	dir := t.TempDir()
+	output := filepath.Join(dir, "Proxy 3")
+	if err := os.Mkdir(output, 0755); err != nil {
+		t.Fatal(err)
+	}
+	u := testUI(t, dir)
+	press(u, tcell.KeyDown, tcell.KeyDown)
+	go func() {
+		post := u.screen.PostEventWait
+		post(tcell.NewEventPaste(true))
+		for _, r := range output {
+			post(tcell.NewEventKey(tcell.KeyRune, r, tcell.ModNone))
+		}
+		post(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone))
+		post(tcell.NewEventPaste(false))
+		post(tcell.NewEventKey(tcell.KeyEnter, 0, tcell.ModNone))
+		post(tcell.NewEventKey(tcell.KeyRune, 'q', tcell.ModNone))
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	if code := u.loop(ctx); code != 0 || u.opts.output != output || u.picker != nil {
+		t.Fatalf("bracketed drop failed: exit %d, %+v", code, u.opts)
+	}
+}
+
+func TestInvalidDropsAndOrdinaryPaste(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(file, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	u := testUI(t, dir)
+	u.paste([]rune("rq3"))
+	if u.edit != nil || u.job != nil || u.focus != sourceField {
+		t.Fatal("pasted text triggered shortcuts")
+	}
+	u.paste([]rune(file))
+	press(u, tcell.KeyEnter)
+	if u.notice == "" || u.opts.input != dir {
+		t.Fatal("unsupported source accepted")
+	}
+	press(u, tcell.KeyEsc)
+	typeText(u, "3")
+	for _, path := range []string{file, file + " " + dir, dir + "\n" + file, filepath.Join(dir, "missing")} {
+		u.paste([]rune(path))
+		press(u, tcell.KeyEnter)
+		if u.notice == "" || u.opts.output != dir || u.picker == nil {
+			t.Fatalf("invalid output accepted: %q", path)
+		}
+		press(u, tcell.KeyEsc)
+	}
+	press(u, tcell.KeyEsc)
+	typeText(u, "0_ab")
+	press(u, tcell.KeyLeft)
+	u.paste([]rune("rq\n"))
+	press(u, tcell.KeyEnter)
+	if u.opts.suffix != "_arqb" {
+		t.Fatalf("paste at cursor: %q", u.opts.suffix)
+	}
+}
+
 func screenText(u *ui) string {
 	var text strings.Builder
 	width, height := u.screen.Size()

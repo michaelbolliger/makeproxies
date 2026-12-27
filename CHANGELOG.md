@@ -5,6 +5,10 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 this project uses [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Set Source and Output in the terminal interface by dragging a clip or folder from Finder.
+
 ## [0.3.0-beta]
 
 - Check every new proxy before publication. Stop on corrupt inputs, invalid LUTs and stalled encodes. Keep existing proxies intact on failure.
